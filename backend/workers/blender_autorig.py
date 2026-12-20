@@ -71,12 +71,22 @@ def _parse_blender_args() -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _slice_centroid_x(coords: List[Tuple[float, float, float]], z_min: float, z_max: float, side: Optional[str], mid_x: float, half_gap: float) -> Optional[Tuple[float, float, float]]:
+def _slice_centroid_x(
+    coords: List[Tuple[float, float, float]],
+    z_min: float,
+    z_max: float,
+    side: Optional[str],
+    mid_x: float,
+    half_gap: float,
+    max_abs_dx: Optional[float] = None,
+) -> Optional[Tuple[float, float, float]]:
     pts = [p for p in coords if z_min <= p[2] <= z_max]
     if side == "left":
         pts = [p for p in pts if p[0] > (mid_x + half_gap)]
     elif side == "right":
         pts = [p for p in pts if p[0] < (mid_x - half_gap)]
+    if max_abs_dx is not None:
+        pts = [p for p in pts if abs(p[0] - mid_x) <= max_abs_dx]
     if len(pts) < 3:
         return None
     n = float(len(pts))
@@ -85,6 +95,55 @@ def _slice_centroid_x(coords: List[Tuple[float, float, float]], z_min: float, z_
         sum(p[1] for p in pts) / n,
         sum(p[2] for p in pts) / n,
     )
+
+
+def _isolate_central_torso_span(
+    waist_band: List[Tuple[float, float, float]],
+    mid_x: float,
+    total_width: float,
+) -> Tuple[float, float, float]:
+    """
+    Isolates the central torso core in the 42%-50% waist height band so separated
+    A-pose hands/wrists hanging into waist height do not inflate torso waist width.
+    Returns (torso_min_x, torso_max_x, torso_core_span).
+    """
+    w_xs = sorted(p[0] for p in waist_band)
+    raw_min, raw_max = w_xs[0], w_xs[-1]
+    raw_span = raw_max - raw_min
+    if len(w_xs) < 10:
+        return raw_min, raw_max, raw_span
+
+    # Gap threshold separating detached limbs from torso (~8% of full width, min 0.04)
+    gap_tol = max(0.08 * total_width, 0.04)
+    clusters: List[List[float]] = [[w_xs[0], w_xs[0], 1]]
+    for x in w_xs[1:]:
+        if (x - clusters[-1][1]) > gap_tol:
+            clusters.append([x, x, 1])
+        else:
+            clusters[-1][1] = x
+            clusters[-1][2] += 1
+
+    if len(clusters) == 1:
+        return raw_min, raw_max, raw_span
+
+    # Select cluster spanning mid_x, or closest cluster within central band
+    central_clusters = [
+        c for c in clusters
+        if (c[0] <= mid_x <= c[1]) or min(abs(c[0] - mid_x), abs(c[1] - mid_x)) <= max(0.06 * total_width, 0.03)
+    ]
+    if not central_clusters:
+        return raw_min, raw_max, raw_span
+
+    core_min = min(c[0] for c in central_clusters)
+    core_max = max(c[1] for c in central_clusters)
+    core_count = int(sum(c[2] for c in central_clusters))
+    core_span = core_max - core_min
+
+    # Reject fragmented sparse clusters (e.g. coarse synthetic grids) that collapse torso width
+    if core_count < max(10, int(0.15 * len(waist_band))) or core_span < (0.15 * total_width):
+        return raw_min, raw_max, raw_span
+
+    return core_min, core_max, core_span
 
 
 def _evaluate_humanoid_apose(coords: List[Tuple[float, float, float]]) -> Tuple[bool, str, Dict[str, float]]:
@@ -122,7 +181,7 @@ def _evaluate_humanoid_apose(coords: List[Tuple[float, float, float]]) -> Tuple[
         return False, "UNSUITABLE_GEOMETRY: Missing torso or shoulder cross-sections.", {}
 
     arm_span = max(p[0] for p in arm_band) - min(p[0] for p in arm_band)
-    waist_span = max(p[0] for p in waist_band) - min(p[0] for p in waist_band)
+    _, _, waist_span = _isolate_central_torso_span(waist_band, mid_x, width)
     if arm_span < waist_span * 1.15:
         return False, "UNSUITABLE_POSE: Arms are not sufficiently separated from torso for automatic skinning.", {}
 
@@ -147,6 +206,8 @@ def _evaluate_humanoid_apose(coords: List[Tuple[float, float, float]]) -> Tuple[
         "width": width,
         "depth": depth,
         "height": height,
+        "torso_core_width": waist_span,
+        "arm_span": arm_span,
     }
     return True, "OK", metrics
 
@@ -157,6 +218,7 @@ def _compute_bone_positions(coords: List[Tuple[float, float, float]], m: Dict[st
     w = m["width"]
     mid_x = m["mid_x"]
     mid_y = m["mid_y"]
+    torso_half_w = 0.5 * m.get("torso_core_width", w * 0.45)
 
     def z_at(frac: float) -> float:
         return min_z + frac * h
@@ -168,19 +230,29 @@ def _compute_bone_positions(coords: List[Tuple[float, float, float]], m: Dict[st
     head_z = z_at(0.84)
     crown_z = z_at(0.97)
 
-    #Refine torso depth Y from actual spine vertices
-    torso_c = _slice_centroid_x(coords, z_at(0.50), z_at(0.72), None, mid_x, 0.0)
+    # Refine torso & head depth Y using central core bounds so extended arms never skew center
+    core_max_dx = max(torso_half_w, 0.18 * w)
+    torso_c = _slice_centroid_x(coords, z_at(0.50), z_at(0.72), None, mid_x, 0.0, max_abs_dx=core_max_dx)
     torso_y = torso_c[1] if torso_c else mid_y
-    head_c = _slice_centroid_x(coords, z_at(0.83), z_at(0.95), None, mid_x, 0.0)
+    head_c = _slice_centroid_x(coords, z_at(0.83), z_at(0.95), None, mid_x, 0.0, max_abs_dx=max(torso_half_w, 0.20 * w))
     head_x = head_c[0] if head_c else mid_x
     head_y = head_c[1] if head_c else torso_y
 
-    # Arm branch geometry: points outside torso core width (~0.16 * width from center)
-    arm_gap = max(0.08 * w, 0.14 * w)
-    l_sh_c = _slice_centroid_x(coords, z_at(0.70), z_at(0.76), "left", mid_x, arm_gap)
-    r_sh_c = _slice_centroid_x(coords, z_at(0.70), z_at(0.76), "right", mid_x, arm_gap)
-    l_hand_c = _slice_centroid_x(coords, z_at(0.48), z_at(0.64), "left", mid_x, max(arm_gap, 0.28 * w))
-    r_hand_c = _slice_centroid_x(coords, z_at(0.48), z_at(0.64), "right", mid_x, max(arm_gap, 0.28 * w))
+    # Arm branch geometry: exclude torso core and isolate shoulder/wrist clusters
+    arm_gap = max(0.32 * torso_half_w, 0.14 * w)
+    shoulder_max_dx = min(0.45 * w, max(torso_half_w * 1.35, 0.28 * w))
+    l_sh_c = _slice_centroid_x(coords, z_at(0.70), z_at(0.76), "left", mid_x, arm_gap, max_abs_dx=shoulder_max_dx)
+    r_sh_c = _slice_centroid_x(coords, z_at(0.70), z_at(0.76), "right", mid_x, arm_gap, max_abs_dx=shoulder_max_dx)
+
+    wrist_gap = max(torso_half_w * 1.15, 0.28 * w)
+    l_hand_c = (
+        _slice_centroid_x(coords, z_at(0.40), z_at(0.60), "left", mid_x, wrist_gap)
+        or _slice_centroid_x(coords, z_at(0.48), z_at(0.66), "left", mid_x, max(arm_gap, 0.28 * w))
+    )
+    r_hand_c = (
+        _slice_centroid_x(coords, z_at(0.40), z_at(0.60), "right", mid_x, wrist_gap)
+        or _slice_centroid_x(coords, z_at(0.48), z_at(0.66), "right", mid_x, max(arm_gap, 0.28 * w))
+    )
 
     l_sh = l_sh_c if l_sh_c else (mid_x + 0.16 * w, torso_y, z_at(0.73))
     r_sh = r_sh_c if r_sh_c else (mid_x - 0.16 * w, torso_y, z_at(0.73))
@@ -190,14 +262,15 @@ def _compute_bone_positions(coords: List[Tuple[float, float, float]], m: Dict[st
     l_elbow = (0.5 * (l_sh[0] + l_wrist[0]), 0.5 * (l_sh[1] + l_wrist[1]), 0.5 * (l_sh[2] + l_wrist[2]))
     r_elbow = (0.5 * (r_sh[0] + r_wrist[0]), 0.5 * (r_sh[1] + r_wrist[1]), 0.5 * (r_sh[2] + r_wrist[2]))
 
-    # Leg branch geometry
+    # Leg branch geometry: restrict X within pelvis/torso core so hanging A-pose hands never pull hip joints outward
     leg_gap = 0.03 * w
-    l_hip_c = _slice_centroid_x(coords, z_at(0.38), z_at(0.48), "left", mid_x, leg_gap)
-    r_hip_c = _slice_centroid_x(coords, z_at(0.38), z_at(0.48), "right", mid_x, leg_gap)
-    l_knee_c = _slice_centroid_x(coords, z_at(0.22), z_at(0.30), "left", mid_x, leg_gap)
-    r_knee_c = _slice_centroid_x(coords, z_at(0.22), z_at(0.30), "right", mid_x, leg_gap)
-    l_ankle_c = _slice_centroid_x(coords, z_at(0.04), z_at(0.11), "left", mid_x, leg_gap)
-    r_ankle_c = _slice_centroid_x(coords, z_at(0.04), z_at(0.11), "right", mid_x, leg_gap)
+    leg_max_dx = max(torso_half_w * 1.10, 0.20 * w)
+    l_hip_c = _slice_centroid_x(coords, z_at(0.36), z_at(0.46), "left", mid_x, leg_gap, max_abs_dx=leg_max_dx)
+    r_hip_c = _slice_centroid_x(coords, z_at(0.36), z_at(0.46), "right", mid_x, leg_gap, max_abs_dx=leg_max_dx)
+    l_knee_c = _slice_centroid_x(coords, z_at(0.22), z_at(0.30), "left", mid_x, leg_gap, max_abs_dx=leg_max_dx)
+    r_knee_c = _slice_centroid_x(coords, z_at(0.22), z_at(0.30), "right", mid_x, leg_gap, max_abs_dx=leg_max_dx)
+    l_ankle_c = _slice_centroid_x(coords, z_at(0.04), z_at(0.11), "left", mid_x, leg_gap, max_abs_dx=leg_max_dx)
+    r_ankle_c = _slice_centroid_x(coords, z_at(0.04), z_at(0.11), "right", mid_x, leg_gap, max_abs_dx=leg_max_dx)
 
     l_hip = l_hip_c if l_hip_c else (mid_x + 0.09 * w, torso_y, hips_z)
     r_hip = r_hip_c if r_hip_c else (mid_x - 0.09 * w, torso_y, hips_z)

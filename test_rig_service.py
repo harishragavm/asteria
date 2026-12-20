@@ -747,6 +747,93 @@ def test_remote_first_rig_worker_and_priority():
     print("[OK] Remote-first adapter contract, auth hygiene, failure modes, oversized limits, and 4-tier priority verified")
 
 
+def test_apose_torso_isolation_and_bone_placement():
+    print("\n=== 7. PHASE D.3.8 STEP 3 A-POSE TORSO ISOLATION & BONE SLICING TESTS ===")
+    from workers import blender_autorig
+
+    def _build_synthetic_humanoid(apose_hands_in_waist: bool = True, fused_arms: bool = False, fused_legs: bool = False):
+        pts = []
+        # Head (Z: 1.50..1.80)
+        for zi in range(8):
+            z = 1.50 + zi * 0.04
+            for xi in range(-3, 4):
+                pts.append((xi * 0.03, 0.0, z))
+                pts.append((xi * 0.03, 0.05, z))
+        # Torso core (Z: 0.72..1.48, X: -0.20..+0.20)
+        for zi in range(20):
+            z = 0.72 + zi * 0.04
+            for xi in range(-5, 6):
+                x = xi * 0.04
+                pts.append((x, -0.06, z))
+                pts.append((x, 0.06, z))
+        # Fused arm mass inside waist band if fused_arms=True
+        if fused_arms:
+            for zi in range(10):
+                z = 0.74 + zi * 0.06
+                for xi in range(-11, 12):
+                    pts.append((xi * 0.04, 0.0, z))
+        else:
+            # Separated upper arms (Z: 0.94..1.34)
+            for zi in range(11):
+                z = 0.94 + zi * 0.04
+                t = (1.34 - z) / 0.40  # 0 at shoulder, 1 at elbow
+                arm_x = 0.24 + t * 0.16
+                for dx in (-0.02, 0.0, 0.02):
+                    pts.append((arm_x + dx, 0.0, z))
+                    pts.append((-arm_x + dx, 0.0, z))
+            # Separated hands/forearms hanging into 42%-50% waist height (Z: 0.74..0.92)
+            if apose_hands_in_waist:
+                for zi in range(6):
+                    z = 0.74 + zi * 0.035
+                    for dx in (-0.02, 0.0, 0.02):
+                        pts.append((0.46 + dx, 0.0, z))
+                        pts.append((-0.46 + dx, 0.0, z))
+        # Legs (Z: 0.0..0.70)
+        for zi in range(18):
+            z = zi * 0.04
+            if fused_legs:
+                for xi in range(-2, 3):
+                    pts.append((xi * 0.02, 0.0, z))
+            else:
+                for lx in (0.11, 0.14):
+                    pts.append((lx, 0.0, z))
+                    pts.append((-lx, 0.0, z))
+        return pts
+
+    # A. True A-pose with low-hanging hands in 42%-50% waist slice MUST PASS
+    apose_pts = _build_synthetic_humanoid(apose_hands_in_waist=True, fused_arms=False, fused_legs=False)
+    ok_a, msg_a, m_a = blender_autorig._evaluate_humanoid_apose(apose_pts)
+    assert ok_a is True, f"Expected A-pose to pass, got: {msg_a}"
+    assert m_a["torso_core_width"] <= 0.45, f"Torso core inflated by hands: {m_a['torso_core_width']}"
+    assert m_a["arm_span"] >= m_a["torso_core_width"] * 1.15
+
+    bones = blender_autorig._compute_bone_positions(apose_pts, m_a)
+    assert len(bones) == len(blender_autorig.CANONICAL_HUMANOID_BONES) == 16
+    l_hip_x = bones["LeftThigh"][0][0]
+    r_hip_x = bones["RightThigh"][0][0]
+    l_wrist_x = bones["LeftForearm"][1][0]
+    assert 0.05 <= l_hip_x <= 0.22, f"LeftThigh head pulled outward by hands: {l_hip_x}"
+    assert -0.22 <= r_hip_x <= -0.05, f"RightThigh head pulled outward by hands: {r_hip_x}"
+    assert l_wrist_x >= 0.35, f"LeftForearm wrist did not reach outer arm/hand: {l_wrist_x}"
+
+    # B. Fused arms MUST FAIL with arm-separation rejection
+    fused_pts = _build_synthetic_humanoid(apose_hands_in_waist=False, fused_arms=True, fused_legs=False)
+    ok_f, msg_f, _ = blender_autorig._evaluate_humanoid_apose(fused_pts)
+    assert ok_f is False and "Arms are not sufficiently separated" in msg_f
+
+    # C. Fused legs MUST FAIL with leg-separation rejection
+    fused_leg_pts = _build_synthetic_humanoid(apose_hands_in_waist=True, fused_arms=False, fused_legs=True)
+    ok_l, msg_l, _ = blender_autorig._evaluate_humanoid_apose(fused_leg_pts)
+    assert ok_l is False and "Legs appear fused" in msg_l
+
+    # D. Coarse sparse grid guard in _isolate_central_torso_span (cannot collapse waist to ~0)
+    sparse_waist = [(-0.34, 0.0, 0.8), (-0.26, 0.0, 0.8), (0.0, 0.0, 0.8), (0.0, 0.0, 0.81), (0.26, 0.0, 0.8), (0.34, 0.0, 0.8)] * 2
+    _, _, iso_span = blender_autorig._isolate_central_torso_span(sparse_waist, mid_x=0.0, total_width=0.68)
+    assert iso_span >= 0.60, f"Sparse waist collapsed falsely to {iso_span}"
+
+    print("[OK] A-pose central torso isolation, fused-arm/leg rejection, sparse guard, and hip/wrist bones verified")
+
+
 if __name__ == "__main__":
     test_real_static_and_legacy_glbs()
     test_rigged_skin_weights_clips_and_morph_inspection()
@@ -754,4 +841,5 @@ if __name__ == "__main__":
     test_rig_config_and_fallbacks()
     test_blender_subprocess_adapter_and_cleanup()
     test_remote_first_rig_worker_and_priority()
-    print("\nALL PHASE D.3.2, D.3.3 & D.3.4 RIG SERVICE TESTS PASSED!")
+    test_apose_torso_isolation_and_bone_placement()
+    print("\nALL PHASE D.3.2, D.3.3, D.3.4 & D.3.8 RIG SERVICE TESTS PASSED!")
