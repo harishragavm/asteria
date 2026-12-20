@@ -1,0 +1,17 @@
+# ASTERIA Backend Dependencies
+# Compatible with Python 3.10 - 3.14 on Windows, Linux, and macOS
+
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+pydantic>=2.8.0,<3.0.0
+python-dotenv>=1.0.0
+huggingface_hub>=0.24.0
+requests>=2.31.0
+gradio_client>=2.0.0
+pillow>=10.0.0
+numpy>=1.26.0
+opencv-python-headless>=4.9.0
+trimesh>=4.0.0
+pyjwt>=2.8.0
+bcrypt>=4.0.0

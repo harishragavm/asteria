@@ -1,0 +1,5 @@
+# Minimal standalone dependencies for ASTERIA Remote Rigging Worker
+# Does NOT require OpenCV, NumPy, Pillow, Trimesh, or AI inference libraries.
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9

@@ -1,0 +1,353 @@
+/* ==========================================================================
+   ASTERIA — ANIMATED DOG MASCOT SYSTEM (WEBSITE-WIDE)
+   Original Golden Dog Mascot with Genuinely Transparent Surroundings
+   ========================================================================== */
+
+.asteria-mascot-container {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  user-select: none;
+  cursor: pointer;
+  transition: transform var(--transition-normal);
+}
+
+.asteria-mascot-container:focus-visible {
+  outline: 2px solid var(--color-sage);
+  outline-offset: 4px;
+  border-radius: var(--radius-lg);
+}
+
+/* Mascot Wrapper */
+.asteria-mascot-wrapper {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  transform-origin: bottom center;
+}
+
+/* --------------------------------------------------------------------------
+   Size & Placement Variants
+   -------------------------------------------------------------------------- */
+
+/* Hero Variant (Login & Register Pages) - Significantly Larger */
+.asteria-mascot--hero {
+  max-width: 440px;
+  width: 100%;
+  min-width: 320px;
+}
+
+.asteria-mascot--hero .asteria-mascot__img {
+  width: 100%;
+  height: auto;
+  max-height: 540px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 16px 32px rgba(37, 38, 35, 0.09)) drop-shadow(0 3px 6px rgba(37, 38, 35, 0.04));
+}
+
+/* Companion Variant (Dashboard Banner) */
+.asteria-mascot--companion {
+  max-width: 240px;
+  width: 100%;
+}
+
+.asteria-mascot--companion .asteria-mascot__img {
+  width: 100%;
+  height: auto;
+  max-height: 280px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 12px 24px rgba(37, 38, 35, 0.07));
+}
+
+/* Guide Variant (My Characters Empty State) */
+.asteria-mascot--guide {
+  max-width: 180px;
+  width: 100%;
+}
+
+.asteria-mascot--guide .asteria-mascot__img {
+  width: 100%;
+  height: auto;
+  max-height: 220px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 8px 18px rgba(37, 38, 35, 0.06));
+}
+
+/* Small Variant (Settings / Badges) */
+.asteria-mascot--small {
+  max-width: 110px;
+  width: 100%;
+}
+
+.asteria-mascot--small .asteria-mascot__img {
+  width: 100%;
+  height: auto;
+  max-height: 120px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 4px 10px rgba(37, 38, 35, 0.05));
+}
+
+/* --------------------------------------------------------------------------
+   Entrance Animations: Walk-In & Settle
+   -------------------------------------------------------------------------- */
+.asteria-mascot--walk-in .asteria-mascot-wrapper {
+  animation: asteria-walk-in 1.1s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes asteria-walk-in {
+  0% {
+    opacity: 0;
+    transform: translateX(-45px) translateY(8px);
+  }
+  25% {
+    transform: translateX(-32px) translateY(-5px) rotate(-1.5deg);
+  }
+  50% {
+    transform: translateX(-18px) translateY(4px) rotate(1deg);
+  }
+  75% {
+    transform: translateX(-6px) translateY(-3px) rotate(-0.5deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) translateY(0) rotate(0deg);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Idle / Sitting / Breathing Animation
+   -------------------------------------------------------------------------- */
+.asteria-mascot--sitting .asteria-mascot-wrapper,
+.asteria-mascot--idle .asteria-mascot-wrapper {
+  animation: asteria-breathe-sit 4.8s ease-in-out infinite;
+  transform-origin: bottom center;
+}
+
+@keyframes asteria-breathe-sit {
+  0%, 100% {
+    transform: translateY(0) scaleY(1) scaleX(1);
+  }
+  50% {
+    transform: translateY(-4px) scaleY(1.014) scaleX(0.992);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Observing Animation (Input Focus Reaction)
+   -------------------------------------------------------------------------- */
+.asteria-mascot--observing .asteria-mascot-wrapper {
+  animation: asteria-observe-gaze 2.6s ease-in-out infinite alternate;
+  transform-origin: bottom center;
+}
+
+@keyframes asteria-observe-gaze {
+  0% {
+    transform: translateY(-2px) rotate(0deg);
+  }
+  100% {
+    transform: translateY(-5px) rotate(2.4deg);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Guiding Animation (Pointing towards Create Character)
+   -------------------------------------------------------------------------- */
+.asteria-mascot--guiding .asteria-mascot-wrapper {
+  animation: asteria-guide-tilt 3.2s ease-in-out infinite;
+  transform-origin: bottom center;
+}
+
+@keyframes asteria-guide-tilt {
+  0%, 100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  35% {
+    transform: translateY(-6px) rotate(-2.5deg);
+  }
+  70% {
+    transform: translateY(-2px) rotate(1.2deg);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Celebrating Animation (Success Action)
+   -------------------------------------------------------------------------- */
+.asteria-mascot--celebrating .asteria-mascot-wrapper {
+  animation: asteria-celebrate-bounce 0.75s cubic-bezier(0.36, 0.07, 0.19, 0.97) infinite;
+  transform-origin: bottom center;
+}
+
+@keyframes asteria-celebrate-bounce {
+  0%, 100% {
+    transform: translateY(0) scale(1);
+  }
+  30% {
+    transform: translateY(-16px) scaleY(1.04) scaleX(0.96);
+  }
+  55% {
+    transform: translateY(-3px) scaleY(0.98) scaleX(1.02);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Blinking Eyelid Overlay
+   -------------------------------------------------------------------------- */
+.asteria-eyelids-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.asteria-eyelid {
+  animation: asteria-blink-cycle 4.6s infinite;
+  transform-origin: center;
+}
+
+.asteria-eyelid--delayed {
+  animation-delay: 0.06s;
+}
+
+@keyframes asteria-blink-cycle {
+  0%, 93%, 100% {
+    opacity: 0;
+    transform: scaleY(0);
+  }
+  95%, 97% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Celebration Star Sparkles
+   -------------------------------------------------------------------------- */
+.asteria-sparkles-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.asteria-sparkle {
+  position: absolute;
+  animation: asteria-sparkle-float 2.2s cubic-bezier(0.25, 1, 0.5, 1) infinite;
+  color: #D4AF37;
+  opacity: 0;
+  font-family: serif;
+}
+
+.asteria-sparkle--1 {
+  top: 10%;
+  right: 12%;
+  animation-delay: 0.2s;
+  font-size: 1.4rem;
+}
+
+.asteria-sparkle--2 {
+  top: 28%;
+  left: 4%;
+  animation-delay: 0.8s;
+  font-size: 1rem;
+}
+
+.asteria-sparkle--3 {
+  top: 6%;
+  left: 24%;
+  animation-delay: 1.4s;
+  font-size: 1.2rem;
+}
+
+@keyframes asteria-sparkle-float {
+  0% {
+    transform: translateY(10px) scale(0) rotate(0deg);
+    opacity: 0;
+  }
+  30% {
+    transform: translateY(0) scale(1) rotate(45deg);
+    opacity: 1;
+  }
+  70% {
+    transform: translateY(-14px) scale(0.9) rotate(90deg);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateY(-26px) scale(0.2) rotate(135deg);
+    opacity: 0;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Interactive Speech Bubble
+   -------------------------------------------------------------------------- */
+.asteria-speech-bubble {
+  position: absolute;
+  top: -50px;
+  left: 50%;
+  transform: translateX(-50%) translateY(0);
+  background: var(--color-white);
+  border: 1px solid var(--color-border);
+  padding: 0.5rem 1rem;
+  border-radius: var(--radius-full);
+  box-shadow: 0 4px 18px rgba(37, 38, 35, 0.08);
+  white-space: nowrap;
+  font-family: var(--font-sans);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  color: var(--color-text-main);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms ease, transform 220ms ease;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.asteria-speech-bubble::after {
+  content: '';
+  position: absolute;
+  bottom: -6px;
+  left: 50%;
+  transform: translateX(-50%) rotate(45deg);
+  width: 10px;
+  height: 10px;
+  background: var(--color-white);
+  border-right: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.asteria-speech-bubble--visible,
+.asteria-mascot-container:hover .asteria-speech-bubble {
+  opacity: 1;
+  transform: translateX(-50%) translateY(-4px);
+}
+
+.asteria-speech-bubble__star {
+  color: #627052;
+  display: inline-flex;
+}
+
+/* --------------------------------------------------------------------------
+   Reduced Motion
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .asteria-mascot-wrapper,
+  .asteria-eyelid,
+  .asteria-sparkle {
+    animation: none !important;
+    transform: none !important;
+  }
+}

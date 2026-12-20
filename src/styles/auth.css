@@ -1,0 +1,401 @@
+/* ==========================================================================
+   ASTERIA — AUTHENTICATION STYLING
+   High-Fidelity Reference Aesthetic: Clean, Organic Sage Curves, Dog Mascot
+   ========================================================================== */
+
+.auth-layout {
+  min-height: 100vh;
+  background-color: var(--color-bg);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 2.5rem 3.5rem;
+  position: relative;
+  overflow-x: hidden;
+}
+
+/* --------------------------------------------------------------------------
+   Organic Background Curves & Ambient Sparkles (Matching Reference)
+   -------------------------------------------------------------------------- */
+.auth-bg-decorations {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+}
+
+/* Top-right sweeping organic curve */
+.auth-bg-decor__curve-top-right {
+  position: absolute;
+  top: -12vw;
+  right: -8vw;
+  width: 48vw;
+  height: 48vw;
+  border-radius: 50%;
+  background: radial-gradient(circle at 55% 45%, rgba(206, 217, 201, 0.45) 0%, rgba(226, 233, 222, 0.2) 65%, rgba(247, 246, 242, 0) 80%);
+  filter: blur(4px);
+}
+
+/* Bottom-left sweeping organic curve */
+.auth-bg-decor__curve-bottom-left {
+  position: absolute;
+  bottom: -10vw;
+  left: -8vw;
+  width: 44vw;
+  height: 44vw;
+  border-radius: 50%;
+  background: radial-gradient(circle at 45% 55%, rgba(206, 217, 201, 0.4) 0%, rgba(225, 232, 220, 0.18) 65%, rgba(247, 246, 242, 0) 80%);
+  filter: blur(4px);
+}
+
+/* Background four-pointed star sparkles */
+.auth-bg-decor__sparkle {
+  position: absolute;
+  color: rgba(165, 174, 155, 0.35);
+  font-family: var(--font-serif);
+  line-height: 1;
+  user-select: none;
+}
+
+.auth-bg-decor__sparkle--1 {
+  top: 14%;
+  left: 42%;
+  font-size: 3.5rem;
+  color: rgba(185, 194, 178, 0.32);
+}
+
+.auth-bg-decor__sparkle--2 {
+  top: 6%;
+  left: 17%;
+  font-size: 1.6rem;
+  color: rgba(185, 194, 178, 0.22);
+}
+
+/* --------------------------------------------------------------------------
+   Header
+   -------------------------------------------------------------------------- */
+.auth-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  max-width: 1140px;
+  margin: 0 auto;
+  position: relative;
+  z-index: 10;
+}
+
+.auth-theme-toggle {
+  background: transparent;
+  border: none;
+  color: #77786F;
+  cursor: pointer;
+  padding: 0.5rem;
+  border-radius: var(--radius-full);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: color var(--transition-fast), transform var(--transition-fast);
+}
+
+.auth-theme-toggle:hover {
+  color: var(--color-text-main);
+  transform: rotate(15deg);
+}
+
+/* --------------------------------------------------------------------------
+   Main Split Layout
+   -------------------------------------------------------------------------- */
+.auth-main {
+  display: grid;
+  grid-template-columns: minmax(560px, 1.45fr) minmax(380px, 420px);
+  gap: 4rem;
+  align-items: center;
+  max-width: 1240px;
+  width: 100%;
+  margin: auto;
+  padding: 2.5rem 0;
+  position: relative;
+  z-index: 10;
+}
+
+.auth-main--single {
+  grid-template-columns: 1fr;
+  max-width: 440px;
+}
+
+/* --------------------------------------------------------------------------
+   Left Column: Hero Lockup (Mascot + Typography + Star Divider)
+   -------------------------------------------------------------------------- */
+.auth-hero-column {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  width: 100%;
+}
+
+.auth-hero-lockup {
+  display: flex;
+  align-items: flex-end;
+  gap: 2.75rem;
+  width: 100%;
+}
+
+.auth-hero-mascot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.auth-hero-typography {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-bottom: 3.5rem;
+  flex: 1;
+}
+
+.auth-hero-title {
+  font-family: var(--font-serif);
+  line-height: 1.08;
+  color: var(--color-text-main);
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.auth-hero-title__greeting {
+  font-size: 2.85rem; /* ~45px */
+  font-weight: 400;
+  color: #2E302B;
+  letter-spacing: -0.01em;
+}
+
+.auth-hero-title__brand {
+  font-size: 3.85rem; /* ~62px */
+  font-weight: 600;
+  color: #1E1F1C;
+  letter-spacing: -0.02em;
+}
+
+/* The iconic star divider: —— ✦ —— */
+.auth-star-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  margin-top: 1.5rem;
+  width: 100%;
+  max-width: 190px;
+}
+
+.auth-star-divider__line {
+  flex: 1;
+  height: 1px;
+  background-color: #8C9682;
+  opacity: 0.55;
+}
+
+.auth-star-divider__star {
+  font-size: 0.9375rem;
+  color: #6C7862;
+  line-height: 1;
+  user-select: none;
+}
+
+/* --------------------------------------------------------------------------
+   Right Column: Floating Card
+   -------------------------------------------------------------------------- */
+.auth-form-column {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+
+.auth-form-card {
+  background-color: var(--color-white);
+  border: 1px solid rgba(230, 229, 223, 0.75);
+  border-radius: 20px;
+  padding: 2.75rem 2.25rem 2.25rem 2.25rem;
+  box-shadow: 0 16px 40px rgba(37, 38, 35, 0.04), 0 2px 8px rgba(37, 38, 35, 0.02);
+  width: 100%;
+  max-width: 410px;
+}
+
+.auth-form-title {
+  font-family: var(--font-serif);
+  font-size: 2.125rem; /* ~34px */
+  font-weight: 600;
+  color: #1E1F1C;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  margin: 0 0 1.75rem 0;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1.125rem;
+  margin-bottom: 1.5rem;
+}
+
+/* Action button with arrow */
+.auth-submit-btn {
+  height: 3rem; /* 48px */
+  border-radius: 12px;
+  background-color: #252623;
+  color: var(--color-white);
+  font-size: 0.9375rem;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border: 1px solid #252623;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+  width: 100%;
+}
+
+.auth-submit-btn:hover:not(:disabled) {
+  background-color: #151614;
+  border-color: #151614;
+}
+
+.auth-submit-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Card bottom prompt */
+.auth-footer-prompt {
+  text-align: center;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  border-top: 1px solid rgba(230, 229, 223, 0.7);
+  padding-top: 1.25rem;
+  margin-top: 0.25rem;
+}
+
+.auth-footer-prompt__text {
+  color: #77786F;
+}
+
+.auth-footer-prompt__link {
+  color: #627052; /* Muted olive/sage green matching reference */
+  font-weight: 600;
+  margin-left: 0.35rem;
+  text-decoration: none;
+  transition: color var(--transition-fast);
+}
+
+.auth-footer-prompt__link:hover {
+  color: #4C573F;
+  text-decoration: underline;
+}
+
+.auth-inline-link {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  text-decoration: none;
+  transition: color var(--transition-fast);
+}
+
+.auth-inline-link:hover {
+  color: var(--color-text-main);
+  text-decoration: underline;
+}
+
+.auth-options-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin-top: -0.25rem;
+}
+
+/* Footer */
+.auth-footer {
+  padding-top: 1.5rem;
+  text-align: center;
+  position: relative;
+  z-index: 10;
+}
+
+.auth-footer__copyright {
+  font-size: var(--font-size-3xs);
+  color: var(--color-text-secondary);
+  letter-spacing: var(--letter-spacing-wide);
+}
+
+/* --------------------------------------------------------------------------
+   Responsive Adaptations
+   -------------------------------------------------------------------------- */
+@media (max-width: 1024px) {
+  .auth-main {
+    grid-template-columns: 1fr;
+    gap: 2.5rem;
+    padding: 1.5rem 0;
+  }
+
+  .auth-hero-column {
+    justify-content: center;
+  }
+
+  .auth-hero-lockup {
+    justify-content: center;
+    align-items: center;
+    gap: 2.25rem;
+  }
+
+  .auth-hero-typography {
+    padding-bottom: 0;
+  }
+
+  .auth-hero-title__greeting {
+    font-size: 2.25rem;
+  }
+
+  .auth-hero-title__brand {
+    font-size: 3.25rem;
+  }
+
+  .asteria-mascot--hero {
+    max-width: 320px;
+  }
+}
+
+@media (max-width: 768px) {
+  .auth-layout {
+    padding: 1.5rem 1.25rem;
+  }
+
+  .auth-hero-lockup {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 1.25rem;
+  }
+
+  .auth-hero-typography {
+    align-items: center;
+    padding-bottom: 0;
+  }
+
+  .auth-hero-title {
+    align-items: center;
+  }
+
+  .auth-star-divider {
+    margin: 1rem auto 0 auto;
+  }
+
+  .auth-form-card {
+    padding: 2rem 1.5rem;
+    border-radius: 16px;
+  }
+
+  .asteria-mascot--hero {
+    max-width: 250px;
+  }
+}
