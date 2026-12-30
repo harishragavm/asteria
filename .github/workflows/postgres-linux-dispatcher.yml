@@ -1,0 +1,135 @@
+name: Linux PostgreSQL Dispatcher Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-pinned-postgres-linux:
+    name: Verify Pinned Commit PostgreSQL on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout pinned audited verification commit
+        uses: actions/checkout@v4
+        with:
+          ref: 3d10ec0eac4f6c153955cd1e57891e4ef2e8eafd
+
+      - name: Assert exact checked-out commit SHA
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          EXPECTED_SHA="3d10ec0eac4f6c153955cd1e57891e4ef2e8eafd"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Unexpected checkout SHA ${ACTUAL_SHA}; expected ${EXPECTED_SHA}."
+            exit 1
+          fi
+          echo "Verified pinned commit: ${ACTUAL_SHA}"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal PostgreSQL database dependencies
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          req_path = pathlib.Path("backend/requirements.txt")
+          prefixes = ("python-dotenv", "psycopg[binary]", "psycopg-pool")
+          minimal_reqs = [
+              line.strip()
+              for line in req_path.read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.strip().startswith("#") and line.strip().startswith(prefixes)
+          ]
+          assert len(minimal_reqs) == 3, (
+              f"Expected 3 database packages in backend/requirements.txt, got {minimal_reqs}"
+          )
+          print("Installing minimal database packages:", minimal_reqs)
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *minimal_reqs])
+          PY
+
+      - name: Verify Linux psycopg driver, ConnectionPool, and read-only SELECT 1
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ASTERIA_ENV: production
+          DB_POOL_MIN_SIZE: "1"
+          DB_POOL_MAX_SIZE: "2"
+          DB_POOL_TIMEOUT_SECONDS: "15"
+          DB_CONNECT_TIMEOUT_SECONDS: "10"
+          DB_SSLMODE: require
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("backend").resolve()))
+
+          raw_db_url = (os.environ.get("DATABASE_URL") or "").strip()
+          if not raw_db_url:
+              print("::error::GitHub Actions secret DATABASE_URL is not configured.")
+              sys.exit(1)
+
+          import psycopg
+          from psycopg import pq
+          import psycopg_pool
+          from services import config, database
+
+          try:
+              print("Python version:", sys.version.split()[0])
+              print("psycopg version:", psycopg.__version__)
+              print("psycopg_pool version:", psycopg_pool.__version__)
+              print("psycopg driver implementation:", pq.__impl__)
+              assert database.is_postgres_driver_available() is True, (
+                  "database.is_postgres_driver_available() must be True on Linux"
+              )
+
+              db_cfg = config.get_database_config()
+              assert db_cfg["backend"] == "postgresql", f"Expected postgresql backend, got {db_cfg['backend']}"
+              assert db_cfg["configured"] is True
+              assert db_cfg["sslmode"] in {"require", "verify-ca", "verify-full"}, (
+                  f"Expected strict SSL mode, got {db_cfg['sslmode']}"
+              )
+
+              print("Database backend:", db_cfg["backend"])
+              print("Target (redacted):", db_cfg["redacted_url"])
+              print("SSL mode:", db_cfg["sslmode"])
+              print(
+                  f"Pool bounds: min={db_cfg['pool_min_size']}, max={db_cfg['pool_max_size']}, "
+                  f"pool_timeout={db_cfg['pool_timeout_seconds']}s, connect_timeout={db_cfg['connect_timeout_seconds']}s"
+              )
+
+              pool = database.get_connection_pool()
+              assert pool is not None
+
+              # Strictly read-only: ensure_schema=False guarantees zero CREATE/ALTER/DDL execution.
+              with database.pg_connection(ensure_schema=False) as conn:
+                  with conn.cursor() as cur:
+                      cur.execute(
+                          "SELECT 1 AS ok, current_database() AS db_name, version() AS pg_version;"
+                      )
+                      row = cur.fetchone()
+                      ok_val = row["ok"] if isinstance(row, dict) else row[0]
+                      db_name = row["db_name"] if isinstance(row, dict) else row[1]
+                      pg_ver = row["pg_version"] if isinstance(row, dict) else row[2]
+                      assert ok_val == 1, f"Unexpected SELECT 1 result: {ok_val}"
+                      print("Read-only SELECT 1 check: PASSED")
+                      print("Connected database:", db_name)
+                      print("PostgreSQL server:", str(pg_ver).split(",")[0])
+          except Exception as exc:
+              safe_msg = config.sanitize_sensitive_text(str(exc))
+              print(f"::error::PostgreSQL Linux verification failed: {safe_msg}")
+              sys.exit(1)
+          finally:
+              database.close_database_pool()
+              print("ConnectionPool cleanup: completed")
+          PY
