@@ -7,7 +7,7 @@ and idempotent DDL initialization when DATABASE_URL is configured.
 from contextlib import contextmanager
 import logging
 import threading
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from .config import get_database_config, is_postgres_configured, sanitize_sensitive_text
 
