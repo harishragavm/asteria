@@ -8,7 +8,7 @@
  * - Distinguishes live FastAPI endpoints from development preview mode.
  */
 
-import { apiRequest, getStoredToken, setStoredToken, isBackendConfigured } from './apiClient';
+import { apiRequest, getApiBaseUrl, getStoredToken, setStoredToken, isBackendConfigured } from './apiClient';
 
 const PREVIEW_USER_KEY = 'asteria_preview_user';
 
@@ -198,7 +198,7 @@ export async function loginWithGoogle() {
 
   // If client ID is present, initiate real OAuth flow or FastAPI redirect
   if (isBackendConfigured()) {
-    window.location.href = `${import.meta.env.VITE_API_BASE_URL}/api/v1/auth/google/login`;
+    window.location.href = `${getApiBaseUrl()}/api/v1/auth/google/login`;
     return { success: true, redirecting: true };
   }
 

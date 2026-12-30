@@ -7,11 +7,11 @@
  * - Bilingual / Thanglish AI friend conversation
  */
 
-import { apiFetchBlob, apiRequest, getStoredToken } from './apiClient';
+import { apiFetchBlob, apiRequest, getApiBaseUrl, getStoredToken } from './apiClient';
 import { hydrateCompanionCharacter } from '../utils/companionVoice';
 import { normalizeUserAvatar, resolveTwoCharacterIdentity } from '../utils/twoCharacterIdentity';
 
-const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || '';
+const API_BASE_URL = getApiBaseUrl();
 let cachedCompanionTemplates = [];
 
 /**

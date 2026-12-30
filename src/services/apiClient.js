@@ -4,7 +4,22 @@
  * Adheres to strict frontend security practices.
  */
 
-const API_BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '';
+export function normalizeApiBaseUrl(rawUrl) {
+  return String(rawUrl || '').trim().replace(/\/+$/, '');
+}
+
+const API_BASE_URL = normalizeApiBaseUrl(
+  typeof import.meta !== 'undefined' ? import.meta.env?.VITE_API_BASE_URL : ''
+);
+
+export function getApiBaseUrl() {
+  return API_BASE_URL;
+}
+
+export function buildApiUrl(endpoint) {
+  const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  return `${API_BASE_URL}${path}`;
+}
 const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
 const STARTUP_RETRY_DELAYS_MS = [450, 900];
 
@@ -95,7 +110,7 @@ export async function apiRequest(
     }
   }
 
-  const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  const url = buildApiUrl(endpoint);
   const retryCap = Math.max(0, Math.min(2, Number(maxStartupRetries) || 0));
 
   for (let attempt = 0; attempt <= retryCap; attempt += 1) {
@@ -176,7 +191,7 @@ export async function apiFetchBlob(endpoint, { headers = {}, requiresAuth = true
     }
   }
 
-  const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  const url = buildApiUrl(endpoint);
 
   try {
     const response = await fetch(url, {
