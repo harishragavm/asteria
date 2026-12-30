@@ -16,13 +16,13 @@ jobs:
       - name: Checkout pinned audited verification commit
         uses: actions/checkout@v4
         with:
-          ref: 3d10ec0eac4f6c153955cd1e57891e4ef2e8eafd
+          ref: 28eb5409cc9f60f0b652976cd45785e5331494d7
 
       - name: Assert exact checked-out commit SHA
         run: |
           set -euo pipefail
           ACTUAL_SHA="$(git rev-parse HEAD)"
-          EXPECTED_SHA="3d10ec0eac4f6c153955cd1e57891e4ef2e8eafd"
+          EXPECTED_SHA="28eb5409cc9f60f0b652976cd45785e5331494d7"
           if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
             echo "::error::Unexpected checkout SHA ${ACTUAL_SHA}; expected ${EXPECTED_SHA}."
             exit 1
