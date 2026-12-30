@@ -834,6 +834,216 @@ def test_apose_torso_isolation_and_bone_placement():
     print("[OK] A-pose central torso isolation, fused-arm/leg rejection, sparse guard, and hip/wrist bones verified")
 
 
+def test_generation_pipeline_rigging_wiring():
+    print("\n=== 8. PHASE D.3.9 STEP 2 PRODUCTION PIPELINE RIGGING WIRING TESTS ===")
+    import base64
+    import tempfile
+    from types import SimpleNamespace
+    import requests
+    from services import generation_service, storage_service
+
+    static_glb = _make_rigged_fixture_glb(
+        include_skin=False,
+        include_weights=False,
+        include_animations=False,
+        include_named_morphs=False,
+    )
+    static_sha = hashlib.sha256(static_glb).hexdigest()
+    rigged_glb = _make_rigged_fixture_glb()
+    rigged_sha = hashlib.sha256(rigged_glb).hexdigest()
+
+    fake_photo_b64 = base64.b64encode(b"VALID_TEST_IMAGE_BYTES_" * 16).decode("ascii")
+    images_payload = [{"name": "apose_ref.png", "dataUrl": f"data:image/png;base64,{fake_photo_b64}"}]
+
+    def _run_job_sync(
+        char_name: str,
+        category: str = "human",
+        style: str = "realistic_3d",
+        recorded_stages=None,
+    ):
+        orig_update = generation_service._update_job_stage
+
+        def spy_update(jid, status, stage, stage_index, **kwargs):
+            if recorded_stages is not None:
+                recorded_stages.append((status, stage_index))
+            return orig_update(jid, status, stage, stage_index, **kwargs)
+
+        fake_analysis = {
+            "category": category,
+            "category_display": "Human Character" if category == "human" else "Animal Character",
+            "is_fullbody": True,
+            "dominant_palette": ["#A5AE9B"],
+        }
+        fake_diag = {
+            "character_name": char_name,
+            "style": style,
+            "category": category,
+            "category_display": fake_analysis["category_display"],
+            "is_fullbody": True,
+            "engine_used": "mock_neural_3d",
+            "texture_mode": "ai_multiview_pbr",
+            "num_vertices": 900,
+            "num_triangles": 1300,
+            "file_size_bytes": len(static_glb),
+            "dominant_palette": ["#A5AE9B"],
+        }
+
+        with (
+            patch.object(generation_service, "analyze_subject", return_value=fake_analysis),
+            patch.object(generation_service, "generate_character_3d", return_value=(static_glb, dict(fake_diag))),
+            patch.object(generation_service, "_update_job_stage", side_effect=spy_update),
+        ):
+            job_id = generation_service.create_generation_job(
+                character_name=char_name,
+                images=images_payload,
+                mode="quick",
+                style=style,
+                category_override=category,
+                user_id="usr_pipeline_owner",
+            )
+            # Wait briefly for daemon thread completion
+            import time
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                st = generation_service.get_job_status(job_id)
+                if st and st.get("status") in ("completed", "failed"):
+                    return st
+                time.sleep(0.02)
+            raise AssertionError(f"Job {job_id} did not finish in time.")
+
+    rig_service.set_rig_backend_adapter(None)
+
+    with tempfile.TemporaryDirectory(prefix="asteria_pipe_store_") as tmp_store_str:
+        tmp_store = Path(tmp_store_str)
+        tmp_models = tmp_store / "models"
+        tmp_models.mkdir(parents=True, exist_ok=True)
+        tmp_chars_file = tmp_store / "characters.json"
+        tmp_chars_file.write_text("[]", encoding="utf-8")
+
+        created_job_ids = []
+        with (
+            patch.object(storage_service, "MODELS_DIR", tmp_models),
+            patch.object(storage_service, "CHARACTERS_FILE", tmp_chars_file),
+        ):
+            # A. Mocked successful remote rigging end-to-end through generation_service
+            remote_tok = "pipeline_rig_secret_token_7788"
+            stages_ok = []
+            with patch.dict(
+                os.environ,
+                {
+                    "ASTERIA_ENV": "production",
+                    "JWT_SECRET": "prod_test_jwt_secret_at_least_32_characters_long",
+                    "RIGGING_ENABLED": "true",
+                    "REMOTE_RIG_INFERENCE_URL": "https://worker.asteria.test/",
+                    "REMOTE_RIG_INFERENCE_TOKEN": remote_tok,
+                },
+                clear=False,
+            ):
+                with patch(
+                    "requests.post",
+                    return_value=SimpleNamespace(
+                        status_code=200,
+                        headers={"Content-Type": "model/gltf-binary"},
+                        content=rigged_glb,
+                        close=lambda: None,
+                    ),
+                ):
+                    job_ok = _run_job_sync("Rigged Hero", category="human", recorded_stages=stages_ok)
+                    created_job_ids.append(job_ok["job_id"])
+
+            assert job_ok["status"] == "completed"
+            assert job_ok["total_stages"] == 8 and job_ok["stage_index"] == 8
+            stage_names_ok = [s[0] for s in stages_ok]
+            for req_st in ("validating", "preparing_data", "generating_geometry", "applying_textures", "preparing_rig", "rigging", "validating_rig", "completed"):
+                assert req_st in stage_names_ok, f"Missing stage '{req_st}' in {stage_names_ok}"
+
+            saved_model = tmp_models / job_ok["model_filename"]
+            assert saved_model.is_file()
+            assert hashlib.sha256(saved_model.read_bytes()).hexdigest() == rigged_sha
+
+            # Verify production safeguard never leaked into public/models
+            pub_copy = BASE_DIR / "public" / "models" / job_ok["model_filename"]
+            assert not pub_copy.exists(), f"Production model leaked into public/models: {pub_copy}"
+
+            # Verify persisted character record & rig metadata
+            persisted = storage_service.get_character_by_id(job_ok["character_id"])
+            assert persisted is not None
+            assert persisted["user_id"] == "usr_pipeline_owner"
+            assert persisted["rigged"] is True
+            assert persisted["rig_status"] == rig_service.RIG_STATUS_RIGGED
+            assert persisted["rig_backend"] == "remote_rig_worker"
+            assert persisted["rig_fallback_applied"] is False
+            assert persisted["rig_capabilities"]["has_skeleton"] is True
+            assert persisted["rig_capabilities"]["bone_count"] == 3
+            assert persisted["rig_notice"] is None
+
+            # Verify delete_character removes stored GLB cleanly
+            assert storage_service.delete_character(job_ok["character_id"]) is True
+            assert not saved_model.exists()
+
+            # B. Disabled rigging -> completed with exact original static GLB preserved
+            stages_dis = []
+            with patch.dict(
+                os.environ,
+                {"RIGGING_ENABLED": "false", "MIRROR_MODELS_TO_PUBLIC": "false"},
+                clear=False,
+            ):
+                job_dis = _run_job_sync("Static Disabled", category="human", recorded_stages=stages_dis)
+                created_job_ids.append(job_dis["job_id"])
+            assert job_dis["status"] == "completed"
+            assert job_dis["rigged"] is False
+            assert job_dis["rig_status"] == rig_service.RIG_STATUS_DISABLED
+            assert job_dis["rig_fallback_applied"] is True
+            assert "rigging" not in [s[0] for s in stages_dis]
+            assert hashlib.sha256((tmp_models / job_dis["model_filename"]).read_bytes()).hexdigest() == static_sha
+
+            # C. Worker offline, timeout, and unsupported topology -> all complete cleanly with static fallback
+            fallback_cases = [
+                ("offline", requests.ConnectionError("unreachable"), "human", rig_service.RIG_STATUS_WORKER_OFFLINE),
+                ("timeout", requests.Timeout("timed out"), "human", rig_service.RIG_STATUS_TIMEOUT),
+                (
+                    "unsupported",
+                    SimpleNamespace(
+                        status_code=422,
+                        headers={"Content-Type": "application/json"},
+                        content=json.dumps({"success": False, "reason_code": "UNSUPPORTED_TOPOLOGY", "error": f"Bad arms {remote_tok}"}).encode("utf-8"),
+                        close=lambda: None,
+                    ),
+                    "human",
+                    rig_service.RIG_STATUS_UNSUPPORTED_TOPOLOGY,
+                ),
+            ]
+            with patch.dict(
+                os.environ,
+                {
+                    "RIGGING_ENABLED": "true",
+                    "REMOTE_RIG_INFERENCE_URL": "https://worker.asteria.test/",
+                    "REMOTE_RIG_INFERENCE_TOKEN": remote_tok,
+                    "MIRROR_MODELS_TO_PUBLIC": "false",
+                },
+                clear=False,
+            ):
+                for cname, side_eff, cat, expected_rig_st in fallback_cases:
+                    patch_kwargs = {"side_effect": side_eff} if isinstance(side_eff, Exception) else {"return_value": side_eff}
+                    with patch("requests.post", **patch_kwargs):
+                        job_fb = _run_job_sync(f"Fallback_{cname}", category=cat)
+                        created_job_ids.append(job_fb["job_id"])
+                    assert job_fb["status"] == "completed"
+                    assert job_fb["rigged"] is False
+                    assert job_fb["rig_status"] == expected_rig_st
+                    assert job_fb["rig_fallback_applied"] is True
+                    assert remote_tok not in json.dumps(job_fb)
+                    saved_fb = storage_service.get_character_by_id(job_fb["character_id"])
+                    assert saved_fb["rig_status"] == expected_rig_st
+                    assert hashlib.sha256((tmp_models / job_fb["model_filename"]).read_bytes()).hexdigest() == static_sha
+
+            with generation_service._LOCK:
+                for jid in created_job_ids:
+                    generation_service._JOBS.pop(jid, None)
+
+    print("[OK] Production generation_service rigging stages, persistence, security safeguard, and static fallbacks verified")
+
+
 if __name__ == "__main__":
     test_real_static_and_legacy_glbs()
     test_rigged_skin_weights_clips_and_morph_inspection()
@@ -842,4 +1052,5 @@ if __name__ == "__main__":
     test_blender_subprocess_adapter_and_cleanup()
     test_remote_first_rig_worker_and_priority()
     test_apose_torso_isolation_and_bone_placement()
-    print("\nALL PHASE D.3.2, D.3.3, D.3.4 & D.3.8 RIG SERVICE TESTS PASSED!")
+    test_generation_pipeline_rigging_wiring()
+    print("\nALL PHASE D.3.2 - D.3.9 RIG SERVICE & PIPELINE TESTS PASSED!")

@@ -148,6 +148,53 @@ class TestPhase30GcpDeploymentFoundation(unittest.TestCase):
             self.assertIsNone(re.search(r"AIza[A-Za-z0-9_-]{20,}", content))
             self.assertIsNone(re.search(r"hf_[A-Za-z0-9]{15,}", content))
 
+    def test_backend_app_cors_allows_configured_origin_and_rejects_untrusted(self):
+        probe_code = """
+import os, sys
+sys.path.insert(0, 'backend')
+from fastapi.testclient import TestClient
+import backend.main as m
+
+with TestClient(m.app) as client:
+    ok_res = client.get('/health', headers={'Origin': 'https://frontend.example.com'})
+    assert ok_res.status_code == 200, ok_res.text
+    assert ok_res.headers.get('access-control-allow-origin') == 'https://frontend.example.com', dict(ok_res.headers)
+    assert ok_res.headers.get('access-control-allow-credentials') == 'true', dict(ok_res.headers)
+
+    opt_res = client.options(
+        '/health',
+        headers={
+            'Origin': 'https://frontend.example.com',
+            'Access-Control-Request-Method': 'GET',
+        },
+    )
+    assert opt_res.status_code == 200, opt_res.status_code
+    assert opt_res.headers.get('access-control-allow-origin') == 'https://frontend.example.com'
+
+    bad_res = client.get('/health', headers={'Origin': 'https://untrusted.example.com'})
+    assert bad_res.status_code == 200
+    assert bad_res.headers.get('access-control-allow-origin') is None, dict(bad_res.headers)
+"""
+        env = dict(os.environ)
+        env.update(
+            {
+                "ASTERIA_ENV": "development",
+                "FREE_ONLY_MODE": "true",
+                "JWT_SECRET": "Test_JWT_Secret_At_Least_32_Characters_Long",
+                "CORS_ALLOWED_ORIGINS": "https://frontend.example.com",
+                "DATABASE_URL": "",
+            }
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            cwd=str(BASE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"CORS subprocess probe failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
