@@ -33,6 +33,7 @@ from services.config import (
     is_free_only_mode,
     is_hf_concept_provider_permitted,
     sanitize_sensitive_text,
+    validate_external_worker_url,
 )
 from services.image_validation import analyze_image_quality
 from services.storage_service import (
@@ -141,16 +142,21 @@ class ConceptProviderUnavailableError(RuntimeError):
 # Cooldown durations (seconds) keyed by reason_code
 _COOLDOWN_SECONDS_BY_REASON: Dict[str, float] = {
     "QUOTA_EXHAUSTED": 900.0,
+    "WORKER_BUSY": 10.0,
     "WORKER_OFFLINE": 60.0,
     "PROVIDER_TIMEOUT": 60.0,
     "PROVIDER_UNAVAILABLE": 30.0,
+    "INVALID_OUTPUT": 30.0,
     "MODEL_ERROR": 30.0,
     "AUTH_ERROR": 300.0,
+    "REDIRECT_BLOCKED": 300.0,
     "PAYMENT_REQUIRED": 300.0,
 }
 
-# Only bounded 1 retry for non-ZeroGPU transient network/5xx errors; never retry quota/auth/billing/offline
-_TRANSIENT_RETRYABLE_REASONS = frozenset({"PROVIDER_UNAVAILABLE"})
+# Only bounded 1 retry for non-ZeroGPU transient unavailability or temporary worker busy lock;
+# never retry quota exhaustion, auth failures, billing blocks, or blocked redirects.
+_TRANSIENT_RETRYABLE_REASONS = frozenset({"PROVIDER_UNAVAILABLE", "WORKER_BUSY"})
+_NON_RETRYABLE_REASON_CODES = frozenset({"PAYMENT_REQUIRED", "AUTH_ERROR", "REDIRECT_BLOCKED"})
 _MAX_TRANSIENT_RETRIES = 1
 
 _HEALTH_LOCK = threading.Lock()
@@ -267,6 +273,7 @@ class CustomRemoteConceptProvider(ConceptGenerationProvider):
     model_id = "self_hosted_image_edit"
     license_info = "User-managed open-source deployment"
     commercial_use_allowed = True
+    MAX_OUTPUT_BYTES = 25 * 1024 * 1024  # 25 MB safety cap for low-RAM host
 
     def __init__(
         self,
@@ -274,9 +281,130 @@ class CustomRemoteConceptProvider(ConceptGenerationProvider):
         worker_token: Optional[str] = None,
         timeout_seconds: float = 90.0,
     ):
-        self.endpoint_url = endpoint_url.strip()
+        self.endpoint_url = (endpoint_url or "").strip().rstrip("/")
         self.worker_token = (worker_token or "").strip() or None
         self.timeout_seconds = max(10.0, min(180.0, float(timeout_seconds)))
+
+    def __repr__(self) -> str:
+        return f"CustomRemoteConceptProvider(endpoint_url={self.endpoint_url!r}, has_token={bool(self.worker_token)})"
+
+    def _sanitize_text(self, text: str) -> str:
+        cleaned = sanitize_sensitive_text(str(text))
+        if self.worker_token and len(self.worker_token) >= 4 and self.worker_token in cleaned:
+            cleaned = cleaned.replace(self.worker_token, "[REDACTED_CONCEPT_INFERENCE_TOKEN]")
+        if self.endpoint_url and "?" in self.endpoint_url and self.endpoint_url in cleaned:
+            cleaned = cleaned.replace(self.endpoint_url, self.endpoint_url.split("?", 1)[0])
+        return cleaned
+
+    @staticmethod
+    def _read_bounded_bytes(resp: Any, max_bytes: int) -> bytes:
+        headers_norm = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+        clen = headers_norm.get("content-length")
+        if clen is not None:
+            try:
+                if int(clen.strip()) > max_bytes:
+                    raise ConceptProviderUnavailableError(
+                        f"External GPU worker output exceeds maximum {max_bytes // (1024 * 1024)}MB limit.",
+                        reason_code="INVALID_OUTPUT",
+                        provider_id="custom_remote_gpu",
+                        retryable=True,
+                    )
+            except ValueError:
+                pass
+
+        raw_attr = getattr(resp, "content", None)
+        if not isinstance(raw_attr, (bytes, bytearray)):
+            iter_fn = getattr(resp, "iter_content", None)
+            if callable(iter_fn):
+                buf = bytearray()
+                for chunk in iter_fn(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ConceptProviderUnavailableError(
+                            f"External GPU worker output exceeds maximum {max_bytes // (1024 * 1024)}MB limit.",
+                            reason_code="INVALID_OUTPUT",
+                            provider_id="custom_remote_gpu",
+                            retryable=True,
+                        )
+                return bytes(buf)
+
+        raw = raw_attr if isinstance(raw_attr, (bytes, bytearray)) else b""
+        if len(raw) > max_bytes:
+            raise ConceptProviderUnavailableError(
+                f"External GPU worker output exceeds maximum {max_bytes // (1024 * 1024)}MB limit.",
+                reason_code="INVALID_OUTPUT",
+                provider_id="custom_remote_gpu",
+                retryable=True,
+            )
+        return bytes(raw)
+
+    def _extract_error_meta(self, resp: Any) -> Tuple[str, str, Optional[int]]:
+        """Extracts (reason_code_hint, sanitized_detail, optional_retry_after) from error responses."""
+        code_hint = ""
+        detail = ""
+        retry_after: Optional[int] = None
+
+        headers_norm = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+        ra_hdr = headers_norm.get("retry-after")
+        if ra_hdr is not None:
+            try:
+                retry_after = max(1, min(300, int(float(ra_hdr.strip()))))
+            except ValueError:
+                retry_after = None
+
+        try:
+            j = resp.json()
+            if isinstance(j, dict):
+                code_hint = str(j.get("error_code") or j.get("reason_code") or j.get("code") or "").strip().upper()
+                detail = str(j.get("detail") or j.get("error") or j.get("message") or "")
+                if retry_after is None and j.get("retry_after_seconds") is not None:
+                    try:
+                        retry_after = max(1, min(300, int(float(j["retry_after_seconds"]))))
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            detail = str(getattr(resp, "text", "") or "")[:160]
+
+        return code_hint, self._sanitize_text(detail)[:180].strip(), retry_after
+
+    def _classify_429(self, resp: Any) -> ConceptProviderUnavailableError:
+        """
+        Distinguishes temporary single-GPU external worker concurrency locks ('WORKER_BUSY')
+        from genuine external quota exhaustion ('QUOTA_EXHAUSTED').
+        """
+        code_hint, detail, retry_after = self._extract_error_meta(resp)
+        low = detail.lower()
+
+        is_quota = code_hint in ("QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED") or (
+            any(tok in low for tok in ("quota", "daily limit", "allowance", "exhausted", "credit"))
+            and not any(tok in low for tok in ("busy", "concurrent", "in progress", "lock"))
+        )
+        if is_quota:
+            msg = "External GPU worker reported quota or rate-limit exhaustion (HTTP 429)"
+            if detail:
+                msg = f"{msg}: {detail}"
+            return ConceptProviderUnavailableError(
+                msg,
+                reason_code="QUOTA_EXHAUSTED",
+                provider_id=self.provider_id,
+                retryable=True,
+                retry_after_seconds=retry_after or 60,
+            )
+
+        msg = "External GPU worker is temporarily busy processing another request (HTTP 429)"
+        if detail:
+            msg = f"{msg}: {detail}"
+        return ConceptProviderUnavailableError(
+            msg,
+            reason_code="WORKER_BUSY",
+            provider_id=self.provider_id,
+            retryable=True,
+            retry_after_seconds=min(retry_after or 10, 30),
+        )
 
     def generate_concept(
         self,
@@ -289,9 +417,14 @@ class CustomRemoteConceptProvider(ConceptGenerationProvider):
     ) -> Tuple[bytes, Dict[str, Any]]:
         import requests
 
-        if not self.endpoint_url.lower().startswith(("http://", "https://")):
+        url_ok, normalized_url, url_err = validate_external_worker_url(
+            self.endpoint_url,
+            env_var_name="CONCEPT_INFERENCE_URL",
+            require_https_in_production=True,
+        )
+        if not url_ok:
             raise ConceptProviderUnavailableError(
-                "CONCEPT_INFERENCE_URL is misconfigured (must start with http:// or https://).",
+                url_err or "CONCEPT_INFERENCE_URL is misconfigured.",
                 reason_code="PROVIDER_UNAVAILABLE",
                 provider_id=self.provider_id,
                 retryable=False,
@@ -308,7 +441,7 @@ class CustomRemoteConceptProvider(ConceptGenerationProvider):
 
         try:
             resp = requests.post(
-                self.endpoint_url,
+                normalized_url,
                 headers=headers,
                 files=files,
                 data={
@@ -319,52 +452,59 @@ class CustomRemoteConceptProvider(ConceptGenerationProvider):
                     "seed": str(seed),
                 },
                 timeout=(5.0, self.timeout_seconds),
+                allow_redirects=False,
             )
-            if resp.status_code in (401, 403):
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if 300 <= status_code < 400:
                 raise ConceptProviderUnavailableError(
-                    "External GPU worker rejected authentication token.",
+                    f"External GPU worker attempted an HTTP redirect (HTTP {status_code}), which is blocked to protect worker credentials.",
+                    reason_code="REDIRECT_BLOCKED",
+                    provider_id=self.provider_id,
+                    retryable=False,
+                    retry_after_seconds=300,
+                )
+            if status_code in (401, 403):
+                raise ConceptProviderUnavailableError(
+                    f"External GPU worker rejected authentication token (HTTP {status_code}).",
                     reason_code="AUTH_ERROR",
                     provider_id=self.provider_id,
                     retryable=False,
+                    retry_after_seconds=300,
                 )
-            if resp.status_code == 402:
+            if status_code == 402:
                 raise ConceptProviderUnavailableError(
                     "External GPU worker reported payment required (blocked under free-only policy).",
                     reason_code="PAYMENT_REQUIRED",
                     provider_id=self.provider_id,
                     retryable=False,
+                    retry_after_seconds=300,
                 )
-            if resp.status_code == 429:
+            if status_code == 429:
+                raise self._classify_429(resp)
+            if status_code >= 400 or status_code < 200:
+                _, detail, _ = self._extract_error_meta(resp)
                 raise ConceptProviderUnavailableError(
-                    "External GPU worker is busy or rate-limited (HTTP 429).",
-                    reason_code="QUOTA_EXHAUSTED",
-                    provider_id=self.provider_id,
-                    retryable=True,
-                    retry_after_seconds=60,
-                )
-            if resp.status_code >= 400:
-                detail = ""
-                try:
-                    j = resp.json()
-                    if isinstance(j, dict):
-                        detail = str(j.get("detail") or j.get("error") or "")
-                except Exception:
-                    detail = (resp.text or "")[:140]
-                raise ConceptProviderUnavailableError(
-                    f"External GPU worker failed (HTTP {resp.status_code}): {sanitize_sensitive_text(detail)}".strip(),
-                    reason_code="MODEL_ERROR" if resp.status_code >= 500 or resp.status_code == 422 else "PROVIDER_UNAVAILABLE",
+                    f"External GPU worker failed (HTTP {status_code}): {detail}".strip().rstrip(":"),
+                    reason_code="MODEL_ERROR" if status_code >= 500 or status_code == 422 else "PROVIDER_UNAVAILABLE",
                     provider_id=self.provider_id,
                     retryable=True,
                 )
 
-            ctype = (resp.headers.get("content-type") or "").lower()
+            headers_norm = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+            ctype = headers_norm.get("content-type", "").lower()
             reported_model = self.model_id
             if "application/json" in ctype:
                 try:
-                    payload = resp.json()
+                    raw_json = self._read_bounded_bytes(resp, self.MAX_OUTPUT_BYTES)
+                    payload = resp.json() if hasattr(resp, "json") else None
+                    if not isinstance(payload, dict) and raw_json:
+                        import json as _json
+                        payload = _json.loads(raw_json.decode("utf-8"))
+                except ConceptProviderUnavailableError:
+                    raise
                 except Exception as jexc:
                     raise ConceptProviderUnavailableError(
-                        f"External GPU worker returned invalid JSON response: {jexc}",
+                        f"External GPU worker returned invalid JSON response: {self._sanitize_text(str(jexc))}",
                         reason_code="INVALID_OUTPUT",
                         provider_id=self.provider_id,
                         retryable=True,
@@ -391,13 +531,13 @@ class CustomRemoteConceptProvider(ConceptGenerationProvider):
                         retryable=True,
                     ) from bexc
             else:
-                raw = resp.content
+                raw = self._read_bounded_bytes(resp, self.MAX_OUTPUT_BYTES)
 
             try:
                 png_bytes, out_w, out_h = _normalize_output_png(raw)
             except Exception as vexc:
                 raise ConceptProviderUnavailableError(
-                    f"External GPU worker returned invalid image data: {vexc}",
+                    f"External GPU worker returned invalid image data: {self._sanitize_text(str(vexc))}",
                     reason_code="INVALID_OUTPUT",
                     provider_id=self.provider_id,
                     retryable=True,
@@ -429,7 +569,7 @@ class CustomRemoteConceptProvider(ConceptGenerationProvider):
             ) from cexc
         except Exception as exc:
             raise ConceptProviderUnavailableError(
-                f"External GPU worker unavailable: {sanitize_sensitive_text(str(exc))[:180]}",
+                f"External GPU worker unavailable: {self._sanitize_text(str(exc))[:180]}",
                 reason_code="PROVIDER_UNAVAILABLE",
                 provider_id=self.provider_id,
                 retryable=True,
@@ -1022,6 +1162,7 @@ def create_concept_generation_job(
         "error": None,
         "error_code": None,
         "provider": None,
+        "provider_errors": [],
         "retryable": True,
         "retry_after_seconds": 0,
         "created_at": time.time(),
@@ -1045,6 +1186,66 @@ def create_concept_generation_job(
         "style": canonical_style,
         "image_type": analysis["image_type"],
     }
+
+
+def _summarize_provider_errors(
+    provider_errors: List[ConceptProviderUnavailableError],
+) -> List[Dict[str, Any]]:
+    """Builds a sanitized ordered diagnostic list without leaking credentials or secrets."""
+    summary: List[Dict[str, Any]] = []
+    for err in provider_errors:
+        summary.append(
+            {
+                "provider_id": err.provider_id,
+                "error_code": err.reason_code,
+                "error": sanitize_sensitive_text(str(err))[:220],
+                "retryable": bool(err.retryable),
+                "retry_after_seconds": int(err.retry_after_seconds),
+            }
+        )
+    return summary
+
+
+def _select_primary_provider_error(
+    provider_errors: List[ConceptProviderUnavailableError],
+) -> Optional[ConceptProviderUnavailableError]:
+    """
+    Selects the primary surfaced provider failure:
+    - Never lets a downstream fallback QUOTA_EXHAUSTED (e.g., ZeroGPU) mask an earlier
+      configured external GPU worker failure (e.g., WORKER_OFFLINE, TIMEOUT, AUTH_ERROR, REDIRECT_BLOCKED).
+    - Preserves provider-specific error_code and concise sanitized fallback context.
+    """
+    if not provider_errors:
+        return None
+    if len(provider_errors) == 1:
+        return provider_errors[0]
+
+    primary: Optional[ConceptProviderUnavailableError] = None
+    for err in provider_errors:
+        if err.provider_id == CustomRemoteConceptProvider.provider_id:
+            primary = err
+            break
+    if primary is None:
+        primary = provider_errors[0]
+
+    secondary_notes = [
+        f"{err.provider_id} ({err.reason_code})"
+        for err in provider_errors
+        if err is not primary
+    ]
+    base_msg = sanitize_sensitive_text(str(primary)).strip()
+    if secondary_notes:
+        combined_msg = f"{base_msg} Fallback status: {'; '.join(secondary_notes)}."
+    else:
+        combined_msg = base_msg
+
+    return ConceptProviderUnavailableError(
+        combined_msg,
+        reason_code=primary.reason_code,
+        provider_id=primary.provider_id,
+        retryable=primary.retryable,
+        retry_after_seconds=primary.retry_after_seconds,
+    )
 
 
 def _run_concept_job(
@@ -1102,7 +1303,7 @@ def _run_concept_job(
                         f"{last_msg} (Cooldown active: retry in {cd_rem}s.)",
                         reason_code=last_code,
                         provider_id=pid,
-                        retryable=(last_code not in ("PAYMENT_REQUIRED", "AUTH_ERROR")),
+                        retryable=(last_code not in _NON_RETRYABLE_REASON_CODES),
                         retry_after_seconds=cd_rem,
                     )
                 )
@@ -1129,7 +1330,8 @@ def _run_concept_job(
                     break
                 except ConceptProviderUnavailableError as cpe:
                     if cpe.reason_code in _TRANSIENT_RETRYABLE_REASONS and attempt < max_attempts:
-                        time.sleep(0.15 * attempt)
+                        delay = 0.25 * attempt if cpe.reason_code == "WORKER_BUSY" else 0.15 * attempt
+                        time.sleep(delay)
                         continue
                     cd_applied = _record_provider_failure(pid, cpe)
                     if cpe.retry_after_seconds <= 0:
@@ -1152,10 +1354,13 @@ def _run_concept_job(
                 break
 
         if generated_bytes is None:
-            top_err = provider_errors[-1] if provider_errors else ConceptProviderUnavailableError(
-                "All configured AI concept providers are currently unavailable.",
-                reason_code="PROVIDER_UNAVAILABLE",
-            )
+            top_err = _select_primary_provider_error(provider_errors)
+            if top_err is None:
+                top_err = ConceptProviderUnavailableError(
+                    "All configured AI concept providers are currently unavailable.",
+                    reason_code="PROVIDER_UNAVAILABLE",
+                )
+            setattr(top_err, "_provider_errors_summary", _summarize_provider_errors(provider_errors))
             raise top_err
 
         _update_concept_job(
@@ -1213,9 +1418,11 @@ def _run_concept_job(
         logger.warning(f"Concept job {job_id} provider unavailable [{cpe.reason_code}]: {sanitize_sensitive_text(str(cpe))}")
         stage_label = {
             "QUOTA_EXHAUSTED": "Free generation quota exhausted",
+            "WORKER_BUSY": "External GPU worker temporarily busy",
             "WORKER_OFFLINE": "External GPU worker offline",
             "PROVIDER_TIMEOUT": "Generation request timed out",
             "AUTH_ERROR": "Provider authentication failed",
+            "REDIRECT_BLOCKED": "External worker redirect blocked",
             "PAYMENT_REQUIRED": "Blocked paid provider policy",
             "INVALID_OUTPUT": "Provider returned invalid image output",
             "MODEL_ERROR": "Concept model error",
@@ -1227,6 +1434,7 @@ def _run_concept_job(
             error=sanitize_sensitive_text(str(cpe)),
             error_code=cpe.reason_code,
             provider=cpe.provider_id,
+            provider_errors=getattr(cpe, "_provider_errors_summary", None),
             retryable=cpe.retryable,
             retry_after_seconds=cpe.retry_after_seconds,
         )

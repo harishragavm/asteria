@@ -9,39 +9,29 @@ Orchestrates character-aware Tamil/English/bilingual conversations with:
 
 from collections import OrderedDict
 import hashlib
-import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from services.fallback_manager import FallbackManager, NoAvailableProviderError
-from services.llm_providers import LLMResult, ProviderInvocationError
+from services.llm_providers import LLMResult, ProviderCancelledError, ProviderInvocationError
+from services.memory_service import (
+    get_memory_fact_items,
+    get_recent_messages,
+    record_conversation_turn,
+)
+from services.multilingual_engine import detect_message_language
+from services.personality_engine import (
+    StreamingMoodParser,
+    build_companion_system_prompt,
+    parse_reply_and_expression,
+)
 
 MAX_MESSAGE_CHARS = 2000
 MAX_HISTORY_MESSAGES = 12
+DEFAULT_MAX_TOKENS = 520
 MAX_IN_MEMORY_SESSIONS = 256
 SESSION_TTL_SECONDS = 3600.0
-
-_TAMIL_UNICODE_RE = re.compile(r"[\u0B80-\u0BFF]")
-_THANGLISH_HYPHEN_SUFFIX_RE = re.compile(
-    r"\b[a-z]{2,}-(?:la|le|ah|aa|ku|kku|oda|ode|nu|um|da|pa|nga)\b",
-    re.IGNORECASE,
-)
-_THANGLISH_WORDS = frozenset(
-    {
-        "vanakkam", "epdi", "eppadi", "iruka", "irukke", "irukinga", "irukkeenga", "iruken",
-        "irukku", "iruku", "enakku", "unakku", "namakku", "avanga", "ivanga", "nalla",
-        "illa", "illai", "ille", "panna", "pannanum", "pannunga", "pannu", "pannalam",
-        "panniten", "kathukudunga", "kathukanum", "karpom", "irundhu", "irunthu", "sollunga",
-        "sollu", "theriyum", "theriyala", "theriyadhu", "venum", "vendaam", "vendam",
-        "machan", "machi", "nanba", "inga", "anga", "enna", "ethu", "eppo", "enga", "yaaru",
-        "romba", "konjam", "kooda", "appo", "apram", "apro", "sari", "seri", "aama", "aamaa",
-        "vaanga", "ponga", "saptingala", "saaptingala", "padikanum", "kudunga", "paaru",
-        "parunga", "oda", "kitta", "thaan", "dhaan", "neenga", "naan", "unga", "namma",
-        "ippo", "ippadi", "oru", "vechu", "vachu", "thanga", "thaanga", "idhu", "adhu",
-        "vandhu", "vanthu", "ellam", "ellaam", "ennoda", "unnoda", "mela", "keezha",
-    }
-)
 
 
 class ConversationValidationError(ValueError):
@@ -56,78 +46,30 @@ class ConversationContextConflictError(PermissionError):
     """Raised if a user attempts to access a conversation_id owned by another user."""
 
 
-def detect_message_language(message: str, configured_language: Optional[str] = None) -> str:
-    """
-    Infers conversational language focus from the user's message and character hint:
-    returns 'English', 'Tamil', 'Thanglish', or 'Tamil & English'.
-    """
-    text = message or ""
-    has_tamil_script = bool(_TAMIL_UNICODE_RE.search(text))
-    ascii_words = re.findall(r"[a-z]+", text.lower())
-    non_brand_ascii = [w for w in ascii_words if w != "asteria"]
-    has_thanglish = bool(_THANGLISH_HYPHEN_SUFFIX_RE.search(text)) or any(
-        w in _THANGLISH_WORDS for w in ascii_words
-    )
-    lang_hint = (configured_language or "").strip().lower()
-
-    if has_tamil_script and len(non_brand_ascii) > 0:
-        return "Tamil & English"
-    if has_tamil_script:
-        return "Tamil"
-    if has_thanglish:
-        return "Thanglish"
-
-    # When the latest message is clearly multi-word English, follow the user's latest turn
-    if len(ascii_words) >= 2:
-        return "English"
-
-    if "both" in lang_hint or "bilingual" in lang_hint or ("tamil" in lang_hint and "english" in lang_hint):
-        return "Tamil & English"
-    if "thanglish" in lang_hint:
-        return "Thanglish"
-    if "tamil" in lang_hint:
-        return "Tamil"
-    return "English"
-
-
 def build_character_system_prompt(
     character_name: Optional[str] = None,
     personality: Optional[str] = None,
     language_mode: str = "English",
+    template_id: Optional[str] = None,
+    companion_category: Optional[str] = None,
+    user_name: Optional[str] = None,
+    memory_facts: Optional[List[str]] = None,
+    memory_items: Optional[List[Dict[str, Any]]] = None,
+    current_message: Optional[str] = None,
+    two_character_mode: bool = False,
 ) -> str:
-    """Builds a natural conversational companion prompt supporting Tamil, English, Thanglish, and bilingual dialogue."""
-    persona_name = (character_name or "ASTERIA").strip() or "ASTERIA"
-    persona_style = (personality or "Warm, natural, thoughtful conversational companion").strip()
-
-    if language_mode == "Tamil":
-        lang_instruction = (
-            "The user wrote in Tamil script. Respond naturally and completely in fluent conversational Tamil (Tamil script), "
-            "avoiding unnecessary switching into English unless technical terms require it."
-        )
-    elif language_mode == "Thanglish":
-        lang_instruction = (
-            "The user is conversing in Thanglish (Tamil written with English/Latin letters mixed with English). "
-            "Reply naturally in friendly conversational Thanglish (Romanized Tamil mixed with natural English), "
-            "avoiding formal Tamil script or stiff all-English paragraphs, while keeping technical terms such as "
-            "Python, variable, function, loop, or API in English."
-        )
-    elif language_mode == "Tamil & English":
-        lang_instruction = (
-            "The user is mixing Tamil script and English. Reply naturally in matching Tamil-English mixed style, "
-            "following the latest message phrasing seamlessly."
-        )
-    else:
-        lang_instruction = (
-            "Respond naturally in clear, warm English. If the user later switches to Tamil script, Thanglish "
-            "(Romanized Tamil), or mixed Tamil-English, adapt naturally to match the latest message."
-        )
-
-    return (
-        f"You are {persona_name}, a realistic digital human companion on the ASTERIA conversational platform. "
-        f"Your personality is: {persona_style}. "
-        f"{lang_instruction} "
-        "Keep replies conversational, helpful, respectful, context-aware, and concise for dialogue. "
-        "Do not act like a language-learning textbook tutor unless asked."
+    """Builds a natural conversational companion prompt via PersonalityEngine."""
+    return build_companion_system_prompt(
+        character_name=character_name,
+        personality=personality,
+        language_mode=language_mode,
+        template_id=template_id,
+        companion_category=companion_category,
+        user_name=user_name,
+        memory_facts=memory_facts,
+        memory_items=memory_items,
+        current_message=current_message,
+        two_character_mode=two_character_mode,
     )
 
 
@@ -192,11 +134,25 @@ class ConversationService:
         conversation_id: Optional[str],
         client_history: List[Dict[str, str]],
         clean_message: str,
+        character_id: Optional[str] = None,
+        memory_owner_id: Optional[str] = None,
     ) -> List[Dict[str, str]]:
         """
-        Merges valid session turns cleanly while preventing cross-user session leakage.
+        Merges valid session turns cleanly while preventing cross-user and cross-companion leakage.
         When client supplies history, client history takes precedence while verifying ownership of conversation_id.
         """
+        memory_scope_id = memory_owner_id or character_id
+
+        def _safe_recent_turns() -> List[Dict[str, str]]:
+            if not memory_scope_id:
+                return []
+            try:
+                persisted = get_recent_messages(user_id, memory_scope_id, limit=MAX_HISTORY_MESSAGES)
+                return [{"role": m["role"], "content": m["content"]} for m in persisted]
+            except Exception as exc:
+                print("Memory history retrieval skipped:", type(exc).__name__)
+                return []
+
         if conversation_id:
             with self._lock:
                 self._evict_expired_sessions()
@@ -205,9 +161,19 @@ class ConversationService:
                     raise ConversationContextConflictError(
                         "Not authorized to access another user's conversation context."
                     )
-                base_turns = client_history if client_history else list(existing.get("turns", []) if existing else [])
+                same_companion = bool(existing and existing.get("character_id") == memory_scope_id)
+                stored_turns = list(existing.get("turns", [])) if (existing and same_companion) else []
+                if client_history:
+                    base_turns = client_history
+                elif stored_turns:
+                    base_turns = stored_turns
+                else:
+                    base_turns = _safe_recent_turns()
         else:
-            base_turns = list(client_history)
+            if client_history:
+                base_turns = list(client_history)
+            else:
+                base_turns = _safe_recent_turns()
 
         # Avoid duplicating final user turn if caller already appended clean_message into history[-1]
         if base_turns and base_turns[-1]["role"] == "user" and base_turns[-1]["content"] == clean_message:
@@ -220,14 +186,18 @@ class ConversationService:
         conversation_id: Optional[str],
         turns_with_user: List[Dict[str, str]],
         assistant_reply: str,
+        character_id: Optional[str] = None,
+        memory_owner_id: Optional[str] = None,
     ) -> None:
         if not conversation_id:
             return
+        memory_scope_id = memory_owner_id or character_id
         updated = (turns_with_user + [{"role": "assistant", "content": assistant_reply}])[-MAX_HISTORY_MESSAGES:]
         with self._lock:
             self._evict_expired_sessions()
             self._sessions[conversation_id] = {
                 "user_id": user_id,
+                "character_id": memory_scope_id,
                 "turns": updated,
                 "updated_at": time.monotonic(),
             }
@@ -244,6 +214,61 @@ class ConversationService:
                 raise ConversationContextConflictError("Not authorized to view another user's conversation context.")
             return list(sess.get("turns", []))
 
+    def clear_character_session(self, user_id: str, character_id: str) -> None:
+        """Clears cached RAM conversation sessions belonging to one user's companion or memory scope."""
+        if not user_id or not character_id:
+            return
+        with self._lock:
+            to_drop = [
+                cid
+                for cid, sess in self._sessions.items()
+                if sess.get("user_id") == user_id and sess.get("character_id") == character_id
+            ]
+            for cid in to_drop:
+                self._sessions.pop(cid, None)
+
+    def _build_turn_prompt_and_language(
+        self,
+        user_id: str,
+        clean_msg: str,
+        turns: List[Dict[str, str]],
+        language: Optional[str],
+        character_id: Optional[str],
+        character_name: Optional[str],
+        personality: Optional[str],
+        template_id: Optional[str],
+        companion_category: Optional[str],
+        user_name: Optional[str],
+        two_character_mode: bool = False,
+        memory_owner_id: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        """Shared language-detection, tiered memory retrieval, and prompt construction for normal & streaming chat."""
+        lang_mode = detect_message_language(
+            clean_msg,
+            configured_language=language,
+            history=turns[:-1],
+        )
+        memory_scope_id = memory_owner_id or character_id
+        memory_items: List[Dict[str, Any]] = []
+        if memory_scope_id:
+            try:
+                memory_items = get_memory_fact_items(user_id, memory_scope_id)
+            except Exception as exc:
+                print("Memory fact retrieval skipped:", type(exc).__name__)
+                memory_items = []
+        system_prompt = build_character_system_prompt(
+            character_name=character_name,
+            personality=personality,
+            language_mode=lang_mode,
+            template_id=template_id,
+            companion_category=companion_category,
+            user_name=user_name,
+            memory_items=memory_items,
+            current_message=clean_msg,
+            two_character_mode=two_character_mode,
+        )
+        return lang_mode, system_prompt
+
     def converse(
         self,
         user_id: str,
@@ -253,7 +278,13 @@ class ConversationService:
         character_name: Optional[str] = None,
         language: Optional[str] = None,
         personality: Optional[str] = None,
-        max_tokens: int = 300,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        character_id: Optional[str] = None,
+        template_id: Optional[str] = None,
+        companion_category: Optional[str] = None,
+        user_name: Optional[str] = None,
+        two_character_mode: bool = False,
+        memory_owner_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         clean_msg = str(message or "").strip()
         if not clean_msg:
@@ -261,8 +292,16 @@ class ConversationService:
         if len(clean_msg) > MAX_MESSAGE_CHARS:
             raise ConversationValidationError(f"Message exceeds maximum length of {MAX_MESSAGE_CHARS} characters.")
 
+        memory_scope_id = memory_owner_id or character_id
         normalized_history = normalize_conversation_history(history)
-        turns = self._resolve_context_turns(user_id, conversation_id, normalized_history, clean_msg)
+        turns = self._resolve_context_turns(
+            user_id,
+            conversation_id,
+            normalized_history,
+            clean_msg,
+            character_id=character_id,
+            memory_owner_id=memory_scope_id,
+        )
 
         msg_hash = hashlib.sha256(clean_msg.encode("utf-8")).hexdigest()[:16]
         flight_key = (user_id, conversation_id or "__stateless__", msg_hash)
@@ -275,25 +314,211 @@ class ConversationService:
             self._in_flight.add(flight_key)
 
         try:
-            lang_mode = detect_message_language(clean_msg, configured_language=language)
-            system_prompt = build_character_system_prompt(
+            lang_mode, system_prompt = self._build_turn_prompt_and_language(
+                user_id=user_id,
+                clean_msg=clean_msg,
+                turns=turns,
+                language=language,
+                character_id=character_id,
                 character_name=character_name,
                 personality=personality,
-                language_mode=lang_mode,
+                template_id=template_id,
+                companion_category=companion_category,
+                user_name=user_name,
+                two_character_mode=two_character_mode,
+                memory_owner_id=memory_scope_id,
             )
             result: LLMResult = self._fallback_manager.execute_chat(
                 messages=turns,
                 system_prompt=system_prompt,
                 max_tokens=max_tokens,
             )
-            self._persist_ephemeral_turn(user_id, conversation_id, turns, result.reply)
+            clean_reply, expression = parse_reply_and_expression(result.reply)
+            diag = self._fallback_manager.get_last_diagnostics()
+            self._persist_ephemeral_turn(
+                user_id,
+                conversation_id,
+                turns,
+                clean_reply,
+                character_id=character_id,
+                memory_owner_id=memory_scope_id,
+            )
+            if memory_scope_id:
+                try:
+                    record_conversation_turn(
+                        user_id=user_id,
+                        character_id=memory_scope_id,
+                        user_message=clean_msg,
+                        assistant_reply=clean_reply,
+                        language=lang_mode,
+                        expression=expression,
+                    )
+                except Exception as exc:
+                    print("Memory persistence skipped:", type(exc).__name__)
             return {
-                "reply": result.reply,
+                "reply": clean_reply,
                 "provider": result.provider_id,
                 "model": result.model,
                 "language": lang_mode,
+                "expression": expression,
+                "animation_state": expression,
                 "latency_ms": result.latency_ms,
                 "turn_count": len(turns) + 1,
+                "streamed": False,
+                "fallback_used": bool(diag.get("fallback_used", False)),
+                "fallback_reason": diag.get("fallback_reason"),
+            }
+        finally:
+            with self._lock:
+                self._in_flight.discard(flight_key)
+
+    def converse_stream(
+        self,
+        user_id: str,
+        message: str,
+        history: Optional[List[Dict[str, Any]]] = None,
+        conversation_id: Optional[str] = None,
+        character_name: Optional[str] = None,
+        language: Optional[str] = None,
+        personality: Optional[str] = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        character_id: Optional[str] = None,
+        template_id: Optional[str] = None,
+        companion_category: Optional[str] = None,
+        user_name: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        two_character_mode: bool = False,
+        memory_owner_id: Optional[str] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Streams an incrementally filtered companion reply through FallbackManager while
+        preserving in-flight duplicate guards, cross-chunk mood stripping, and atomic memory writes.
+        """
+        clean_msg = str(message or "").strip()
+        if not clean_msg:
+            raise ConversationValidationError("Message cannot be empty.")
+        if len(clean_msg) > MAX_MESSAGE_CHARS:
+            raise ConversationValidationError(f"Message exceeds maximum length of {MAX_MESSAGE_CHARS} characters.")
+
+        memory_scope_id = memory_owner_id or character_id
+        normalized_history = normalize_conversation_history(history)
+        turns = self._resolve_context_turns(
+            user_id,
+            conversation_id,
+            normalized_history,
+            clean_msg,
+            character_id=character_id,
+            memory_owner_id=memory_scope_id,
+        )
+
+        msg_hash = hashlib.sha256(clean_msg.encode("utf-8")).hexdigest()[:16]
+        flight_key = (user_id, conversation_id or "__stateless__", msg_hash)
+
+        with self._lock:
+            if flight_key in self._in_flight:
+                raise DuplicateConversationRequestError(
+                    "Identical message request is already processing. Please wait for the response."
+                )
+            self._in_flight.add(flight_key)
+
+        try:
+            lang_mode, system_prompt = self._build_turn_prompt_and_language(
+                user_id=user_id,
+                clean_msg=clean_msg,
+                turns=turns,
+                language=language,
+                character_id=character_id,
+                character_name=character_name,
+                personality=personality,
+                template_id=template_id,
+                companion_category=companion_category,
+                user_name=user_name,
+                two_character_mode=two_character_mode,
+                memory_owner_id=memory_scope_id,
+            )
+
+            yield {
+                "type": "start",
+                "conversation_id": conversation_id,
+                "language": lang_mode,
+                "turn_count": len(turns) + 1,
+            }
+
+            mood_parser = StreamingMoodParser()
+            final_meta: Optional[Dict[str, Any]] = None
+
+            for evt in self._fallback_manager.execute_chat_stream(
+                messages=turns,
+                system_prompt=system_prompt,
+                max_tokens=max_tokens,
+                cancel_event=cancel_event,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelledError("Client cancelled stream.")
+
+                if evt.get("type") == "chunk":
+                    visible_delta = mood_parser.feed(str(evt.get("text") or ""))
+                    if visible_delta:
+                        yield {
+                            "type": "delta",
+                            "text": visible_delta,
+                            "provider": evt.get("provider"),
+                            "model": evt.get("model"),
+                        }
+                elif evt.get("type") == "complete":
+                    final_meta = evt
+
+            trailing_delta, clean_reply, expression = mood_parser.finalize()
+            if trailing_delta:
+                yield {
+                    "type": "delta",
+                    "text": trailing_delta,
+                    "provider": final_meta.get("provider") if final_meta else None,
+                    "model": final_meta.get("model") if final_meta else None,
+                }
+
+            if not clean_reply:
+                raise ProviderInvocationError(
+                    "AI provider returned an empty response.",
+                    failure_kind="service_unavailable",
+                    provider_id=str((final_meta or {}).get("provider") or "unknown"),
+                )
+
+            self._persist_ephemeral_turn(
+                user_id,
+                conversation_id,
+                turns,
+                clean_reply,
+                character_id=character_id,
+                memory_owner_id=memory_scope_id,
+            )
+            if memory_scope_id:
+                try:
+                    record_conversation_turn(
+                        user_id=user_id,
+                        character_id=memory_scope_id,
+                        user_message=clean_msg,
+                        assistant_reply=clean_reply,
+                        language=lang_mode,
+                        expression=expression,
+                    )
+                except Exception as exc:
+                    print("Streaming memory persistence skipped:", type(exc).__name__)
+
+            meta = final_meta or {}
+            yield {
+                "type": "done",
+                "reply": clean_reply,
+                "provider": meta.get("provider"),
+                "model": meta.get("model"),
+                "language": lang_mode,
+                "expression": expression,
+                "animation_state": expression,
+                "latency_ms": meta.get("latency_ms", 0),
+                "turn_count": len(turns) + 1,
+                "streamed": True,
+                "fallback_used": bool(meta.get("fallback_used", False)),
+                "fallback_reason": meta.get("fallback_reason"),
             }
         finally:
             with self._lock:

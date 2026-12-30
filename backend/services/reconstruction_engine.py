@@ -8,15 +8,37 @@ Generates subject-specific 3D character geometry and textures directly from the 
 5. Strict Geometric & Structural GLB Validation (fails honestly if neural reconstruction is unavailable).
 """
 
+import base64
 import io
 import os
 import json
 import time
 import struct
 import logging
+import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional, List
+
+_USAGE_CONTEXT_LOCAL = threading.local()
+
+
+@contextmanager
+def reconstruction_usage_context(
+    job_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+):
+    """Binds per-thread job_id/user_id metadata for GPU ledger logging without changing generate_character_3d call args."""
+    prev = getattr(_USAGE_CONTEXT_LOCAL, "ctx", None)
+    _USAGE_CONTEXT_LOCAL.ctx = {"job_id": job_id, "user_id": user_id}
+    try:
+        yield
+    finally:
+        _USAGE_CONTEXT_LOCAL.ctx = prev
+
+MAX_REMOTE_3D_OUTPUT_BYTES = 100 * 1024 * 1024  # 100 MB GLB safety cap
+REMOTE_3D_PROTOCOL_VERSION = "asteria.3d.v1"
 
 import cv2
 import numpy as np
@@ -642,6 +664,107 @@ def _detect_human_face_opencv(bgr: np.ndarray) -> bool:
     return bool(analyze_face(bgr).get("face_detected", False))
 
 
+def _detect_stylized_character_silhouette(
+    bgr: np.ndarray,
+    raw_img: np.ndarray,
+    has_alpha: bool,
+    edge_density: float,
+) -> Dict[str, Any]:
+    """
+    Detects whether an uploaded illustration or AI render (e.g., anime, cartoon, 3D mascot
+    from ChatGPT/Gemini) depicts an isolated standing character on a clean or studio backdrop,
+    without falsely misclassifying random scenery or blank frames as a character.
+    """
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    total_std = float(np.std(gray))
+
+    # Reject completely blank or flat-color images immediately
+    if total_std < 6.0:
+        return {
+            "stylized_character_detected": False,
+            "stylized_fullbody": False,
+            "is_clean_backdrop": True,
+            "foreground_ratio": 0.0,
+            "vertical_span_ratio": 0.0,
+        }
+
+    # Check border / corner uniformity to detect studio or solid/soft-gradient AI backgrounds
+    corners = np.array(
+        [
+            bgr[0:max(2, h // 20), 0:max(2, w // 20)].reshape(-1, 3),
+            bgr[0:max(2, h // 20), w - max(2, w // 20):w].reshape(-1, 3),
+            bgr[h - max(2, h // 20):h, 0:max(2, w // 20)].reshape(-1, 3),
+            bgr[h - max(2, h // 20):h, w - max(2, w // 20):w].reshape(-1, 3),
+        ],
+        dtype=object,
+    )
+    corner_samples = np.vstack([c.astype(np.float32) for c in corners])
+    bg_color = np.median(corner_samples, axis=0)
+    corner_spread = float(np.mean(np.std(corner_samples, axis=0)))
+    is_clean_backdrop = bool(has_alpha or corner_spread < 24.0)
+
+    if has_alpha and raw_img.ndim == 3 and raw_img.shape[2] == 4:
+        fg_mask = (raw_img[:, :, 3] > 20).astype(np.uint8)
+    elif is_clean_backdrop:
+        diff = np.linalg.norm(bgr.astype(np.float32) - bg_color[None, None, :], axis=2)
+        fg_mask = (diff > 22.0).astype(np.uint8)
+    else:
+        # Fallback foreground separation using GrabCut on central subject rectangle
+        fg_mask = np.zeros((h, w), dtype=np.uint8)
+        try:
+            gc_mask = np.zeros((h, w), dtype=np.uint8)
+            rect = (max(1, int(w * 0.08)), max(1, int(h * 0.04)), max(4, int(w * 0.84)), max(4, int(h * 0.92)))
+            bgd_model = np.zeros((1, 65), np.float64)
+            fgd_model = np.zeros((1, 65), np.float64)
+            cv2.grabCut(bgr, gc_mask, rect, bgd_model, fgd_model, 2, cv2.GC_INIT_WITH_RECT)
+            fg_mask = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 1, 0).astype(np.uint8)
+        except Exception:
+            fg_mask = np.zeros((h, w), dtype=np.uint8)
+
+    fg_ratio = float(np.sum(fg_mask > 0) / max(1, h * w))
+    ys, xs = np.where(fg_mask > 0)
+    if len(ys) < max(32, int(h * w * 0.03)):
+        return {
+            "stylized_character_detected": False,
+            "stylized_fullbody": False,
+            "is_clean_backdrop": is_clean_backdrop,
+            "foreground_ratio": round(fg_ratio, 3),
+            "vertical_span_ratio": 0.0,
+        }
+
+    y_min, y_max = int(ys.min()), int(ys.max())
+    x_min, x_max = int(xs.min()), int(xs.max())
+    vert_span = float((y_max - y_min + 1) / max(1, h))
+    horiz_span = float((x_max - x_min + 1) / max(1, w))
+    center_x = float(((x_min + x_max) * 0.5) / max(1, w))
+
+    # A valid standalone stylized character occupies bounded foreground (not empty, not full-wall noise),
+    # has meaningful visual structure (edge_density >= 0.01), and sits plausibly upright/centered.
+    plausible_character = bool(
+        0.04 <= fg_ratio <= 0.85
+        and vert_span >= 0.35
+        and horiz_span >= 0.12
+        and edge_density >= 0.008
+        and 0.20 <= center_x <= 0.80
+        and (is_clean_backdrop or vert_span >= 0.48)
+    )
+    stylized_fullbody = bool(
+        plausible_character
+        and vert_span >= 0.52
+        and y_min <= int(h * 0.32)
+        and y_max >= int(h * 0.72)
+    )
+
+    return {
+        "stylized_character_detected": plausible_character,
+        "stylized_fullbody": stylized_fullbody,
+        "is_clean_backdrop": is_clean_backdrop,
+        "foreground_ratio": round(fg_ratio, 3),
+        "vertical_span_ratio": round(vert_span, 3),
+    }
+
+
 def analyze_subject(photo_bytes: bytes) -> Dict[str, Any]:
     """
     Analyzes an uploaded photograph or illustration:
@@ -695,19 +818,23 @@ def analyze_subject(photo_bytes: bytes) -> Dict[str, Any]:
         face_info = analyze_face(bgr)
         pose_info = analyze_body_pose(bgr)
         has_human_face = bool(face_info["face_detected"])
+        silhouette_info = _detect_stylized_character_silhouette(bgr, img, has_alpha, edge_density)
 
         is_fullbody = bool(pose_info["classification"] == "FULL_BODY")
-        if pose_info["classification"] == "UNKNOWN" and (is_white_bg or has_alpha):
-            bottom_strip = bgr[int(h * 0.85):h, :]
-            if has_alpha:
-                alpha_strip = img[int(h * 0.85):h, :, 3]
-                bottom_fg = float(np.sum(alpha_strip > 20) / max(1, alpha_strip.size))
-            else:
-                bottom_fg = float(
-                    np.sum(np.mean(bottom_strip, axis=2) < 220)
-                    / max(1, bottom_strip.shape[0] * bottom_strip.shape[1])
-                )
-            is_fullbody = bool(bottom_fg > 0.04)
+        if pose_info["classification"] == "UNKNOWN":
+            if silhouette_info.get("stylized_fullbody"):
+                is_fullbody = True
+            elif is_white_bg or has_alpha:
+                bottom_strip = bgr[int(h * 0.85):h, :]
+                if has_alpha:
+                    alpha_strip = img[int(h * 0.85):h, :, 3]
+                    bottom_fg = float(np.sum(alpha_strip > 20) / max(1, alpha_strip.size))
+                else:
+                    bottom_fg = float(
+                        np.sum(np.mean(bottom_strip, axis=2) < 220)
+                        / max(1, bottom_strip.shape[0] * bottom_strip.shape[1])
+                    )
+                is_fullbody = bool(bottom_fg > 0.04)
 
         has_multiple_subjects = bool(face_info["multiple_faces"] or pose_info["multiple_people"])
 
@@ -715,18 +842,23 @@ def analyze_subject(photo_bytes: bytes) -> Dict[str, Any]:
         if gold_fur_ratio > 0.35 and has_alpha and not has_human_face:
             cat = "mascot"
             display = "Mascot Character"
-        elif has_human_face and not is_white_bg and edge_density > 0.03:
+        elif has_human_face and not is_white_bg and not silhouette_info.get("is_clean_backdrop") and edge_density > 0.03:
             cat = "human"
             display = "Human Digital Character"
         elif gold_fur_ratio > 0.35 and not has_human_face and (skin_ratio < 0.20 or float(np.median(hsv_roi[:, :, 1])) > 120):
             cat = "animal"
             display = "Animal Character"
-        elif skin_ratio > 0.22 and not is_white_bg and edge_density > 0.05:
+        elif skin_ratio > 0.22 and not is_white_bg and not silhouette_info.get("is_clean_backdrop") and edge_density > 0.05:
             cat = "human"
             display = "Human Digital Character"
-        elif is_white_bg and (skin_ratio > 0.12 or is_fullbody):
+        elif (is_white_bg or silhouette_info.get("is_clean_backdrop")) and (
+            silhouette_info.get("stylized_character_detected") or skin_ratio > 0.12 or is_fullbody
+        ):
             cat = "cartoon"
-            display = "Stylized Character (Illustration/Caricature)"
+            display = "Stylized Character (Anime / Cartoon / 3D)"
+        elif silhouette_info.get("stylized_fullbody") and gold_fur_ratio < 0.25:
+            cat = "cartoon"
+            display = "Stylized Character (Anime / Cartoon / 3D)"
         elif skin_ratio > 0.25 or has_human_face:
             cat = "human"
             display = "Human Digital Character"
@@ -756,6 +888,7 @@ def analyze_subject(photo_bytes: bytes) -> Dict[str, Any]:
             "height": int(h),
             "face_info": face_info,
             "pose_info": pose_info,
+            "character_silhouette": silhouette_info,
         }
     except Exception as e:
         logger.warning(f"Subject analysis failed: {e}")
@@ -1165,36 +1298,68 @@ def _build_dual_hemisphere_atlas(
     return atlas_img
 
 
+def _geom_has_uv_texture(geom: trimesh.Trimesh) -> bool:
+    """Returns True when a Trimesh geometry includes matching UVs and an embedded base texture."""
+    mat = getattr(getattr(geom, "visual", None), "material", None)
+    has_tex = getattr(mat, "baseColorTexture", None) is not None or getattr(mat, "image", None) is not None
+    uv = getattr(getattr(geom, "visual", None), "uv", None)
+    return uv is not None and len(uv) == len(geom.vertices) and has_tex
+
+
 def _apply_neural_texture_and_export_glb(
     mesh_path: str,
     photo_bytes: bytes,
     style: str = "stylized",
 ) -> Tuple[bytes, Dict[str, int]]:
     """
-    Loads the subject-specific neural 3D mesh, centers/normalizes it, projects the
-    dual-hemisphere silhouette-aligned PBR texture atlas, and exports binary glTF 2.0 (.glb).
+    Loads the subject-specific neural 3D mesh or Scene, centers/normalizes it without
+    dropping sub-meshes, preserves native AI PBR textures or projects a dual-hemisphere
+    silhouette-aligned PBR texture atlas, and exports binary glTF 2.0 (.glb).
     """
-    scene = trimesh.load(mesh_path)
-    if isinstance(scene, trimesh.Scene):
-        geoms = list(scene.geometry.values())
+    loaded = trimesh.load(mesh_path)
+    if isinstance(loaded, trimesh.Scene):
+        geoms = [
+            g for g in loaded.geometry.values()
+            if isinstance(g, trimesh.Trimesh) and len(g.vertices) > 0
+        ]
         if not geoms:
             raise ValueError("Neural 3D scene contained no geometry.")
-        mesh = geoms[0]
+
+        combined = loaded.to_geometry()
+        total_verts = len(combined.vertices)
+        total_faces = len(combined.faces)
+        if total_verts < 800 or total_faces < 1200:
+            raise ValueError(
+                f"Neural reconstruction mesh resolution too low ({total_verts} vertices, {total_faces} faces)."
+            )
+
+        if any(_geom_has_uv_texture(g) for g in geoms):
+            sc = loaded.copy()
+            bounds = sc.bounds if sc.bounds is not None else combined.bounds
+            extents = sc.extents if sc.extents is not None else combined.extents
+            min_b, max_b = bounds[0], bounds[1]
+            center = (min_b + max_b) / 2.0
+            scale = 1.8 / max(1e-5, float(max(extents)))
+            sc.apply_translation(-center)
+            sc.apply_scale(scale)
+            glb_bytes = sc.export(file_type="glb")
+            return glb_bytes, {
+                "num_vertices": total_verts,
+                "num_triangles": total_faces,
+                "texture_mode": "ai_multiview_pbr",
+            }
+
+        mesh = combined
     else:
-        mesh = scene
+        mesh = loaded
 
     if len(mesh.vertices) < 800 or len(mesh.faces) < 1200:
         raise ValueError(
             f"Neural reconstruction mesh resolution too low ({len(mesh.vertices)} vertices, {len(mesh.faces)} faces)."
         )
 
-    # Check if the remote model already includes genuine UV texture visuals (e.g. TRELLIS / Hunyuan3D-2 / custom GPU)
-    has_existing_uv_texture = (
-        hasattr(mesh.visual, "uv")
-        and mesh.visual.uv is not None
-        and len(mesh.visual.uv) == len(mesh.vertices)
-        and getattr(getattr(mesh.visual, "material", None), "baseColorTexture", None) is not None
-    )
+    # Check if the single mesh already includes genuine UV texture visuals (e.g. TRELLIS / Hunyuan3D-2 / custom GPU)
+    has_existing_uv_texture = _geom_has_uv_texture(mesh)
 
     # Center and normalize scale cleanly for CharacterViewer3D
     m = mesh.copy()
@@ -1342,21 +1507,221 @@ def _call_trellis_textured_3d(
     if not glb_path or not os.path.exists(glb_path):
         raise RuntimeError(f"TRELLIS returned invalid GLB path: {glb_path}")
     return glb_path
-def _call_remote_custom_gpu(remote_url: str, temp_img_path: Path, style: str) -> Optional[str]:
-    """Optional custom user GPU server endpoint configured via REMOTE_3D_INFERENCE_URL."""
-    import requests
-    with open(temp_img_path, "rb") as f:
-        resp = requests.post(
-            remote_url,
-            files={"image": (temp_img_path.name, f, "image/png")},
-            data={"style": style},
-            timeout=90,
+def _read_bounded_3d_response_bytes(resp: Any, max_bytes: int) -> bytes:
+    """Reads an HTTP response body cleanly using bounded streaming chunks."""
+    iter_fn = getattr(resp, "iter_content", None)
+    if callable(iter_fn):
+        chunks: List[bytes] = []
+        total = 0
+        for chunk in iter_fn(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(
+                    f"Remote 3D worker output exceeds maximum {max_bytes // (1024 * 1024)}MB limit."
+                )
+            chunks.append(chunk)
+        if chunks:
+            return b"".join(chunks)
+
+    raw_content = getattr(resp, "content", b"") or b""
+    if len(raw_content) > max_bytes:
+        raise RuntimeError(
+            f"Remote 3D worker output exceeds maximum {max_bytes // (1024 * 1024)}MB limit."
         )
-    resp.raise_for_status()
-    out_glb = temp_img_path.with_suffix(".remote.glb")
-    with open(out_glb, "wb") as f:
-        f.write(resp.content)
-    return str(out_glb)
+    return raw_content
+
+
+def _extract_remote_3d_error_info(resp: Any, max_bytes: int = 64 * 1024) -> Tuple[str, str]:
+    """Extracts sanitized (reason_code, detail) from a failed remote 3D HTTP response."""
+    from services.config import sanitize_sensitive_text
+
+    reason_code = ""
+    detail = ""
+    try:
+        raw_err = _read_bounded_3d_response_bytes(resp, max_bytes)
+        if raw_err:
+            try:
+                parsed = json.loads(raw_err.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    reason_code = str(parsed.get("reason_code") or "").strip().upper()[:48]
+                    detail = str(parsed.get("error") or parsed.get("detail") or parsed.get("message") or "")[:200]
+            except Exception:
+                detail = raw_err.decode("utf-8", errors="replace")[:160]
+    except Exception:
+        try:
+            detail = str(getattr(resp, "text", "") or "")[:160]
+        except Exception:
+            detail = ""
+    return sanitize_sensitive_text(reason_code), sanitize_sensitive_text(detail.strip())
+
+
+def _extract_remote_3d_error(resp: Any, max_bytes: int = 64 * 1024) -> str:
+    """Backward-compatible wrapper returning sanitized error text."""
+    _, detail = _extract_remote_3d_error_info(resp, max_bytes=max_bytes)
+    return detail
+
+
+def _call_remote_custom_gpu(
+    remote_url: str,
+    temp_img_path: Path,
+    style: str,
+    extra_images: Optional[list] = None,
+    category: str = "human",
+    output_format: str = "glb",
+    texture_size: int = 1024,
+    remove_background: bool = True,
+    seed: int = 42,
+    worker_token: Optional[str] = None,
+    timeout_seconds: Optional[float] = None,
+) -> Optional[str]:
+    """Optional hardened custom GPU server endpoint configured via REMOTE_3D_INFERENCE_URL (asteria.3d.v1)."""
+    import requests
+    from services.config import (
+        get_3d_worker_config,
+        get_env_var,
+        is_free_only_mode,
+        sanitize_sensitive_text,
+        validate_external_worker_url,
+    )
+
+    url_ok, normalized_url, url_err = validate_external_worker_url(
+        remote_url,
+        env_var_name="REMOTE_3D_INFERENCE_URL",
+        require_https_in_production=True,
+    )
+    if not url_ok:
+        raise RuntimeError(url_err or "REMOTE_3D_INFERENCE_URL is invalid.")
+
+    cfg = get_3d_worker_config()
+    read_timeout = float(timeout_seconds if timeout_seconds is not None else cfg["timeout_seconds"])
+    connect_timeout = min(10.0, read_timeout)
+
+    token = (worker_token if worker_token is not None else (get_env_var("REMOTE_3D_INFERENCE_TOKEN") or "")).strip()
+    headers: Dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Asteria-Worker-Token"] = token
+
+    primary_bytes = Path(temp_img_path).read_bytes()
+    files: List[Tuple[str, Tuple[str, bytes, str]]] = [
+        ("image", (Path(temp_img_path).name, primary_bytes, "image/png"))
+    ]
+    for idx, extra in enumerate((extra_images or [])[:3], start=1):
+        if extra and len(extra) > 100:
+            files.append((f"extra_image_{idx}", (f"extra_{idx}.png", extra, "image/png")))
+
+    form_data = {
+        "protocol_version": REMOTE_3D_PROTOCOL_VERSION,
+        "style": str(style or "stylized"),
+        "category": str(category or "human"),
+        "output_format": str(output_format or "glb"),
+        "texture_size": str(max(256, min(2048, int(texture_size)))),
+        "remove_background": "true" if remove_background else "false",
+        "seed": str(int(seed)),
+    }
+
+    resp = None
+    try:
+        resp = requests.post(
+            normalized_url,
+            headers=headers,
+            files=files,
+            data=form_data,
+            timeout=(connect_timeout, read_timeout),
+            allow_redirects=False,
+            stream=True,
+        )
+        status = int(getattr(resp, "status_code", 0) or 0)
+        headers_norm = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+        resp_proto = headers_norm.get("x-asteria-protocol-version", "").strip()
+        if resp_proto and resp_proto != REMOTE_3D_PROTOCOL_VERSION:
+            raise RuntimeError(
+                f"Remote 3D worker protocol mismatch ('{resp_proto}'); expected '{REMOTE_3D_PROTOCOL_VERSION}'."
+            )
+
+        if 300 <= status < 400:
+            raise RuntimeError("Remote 3D worker attempted an HTTP redirect, which is blocked for security.")
+        if status in (401, 403):
+            raise RuntimeError(f"Remote 3D worker rejected authentication (HTTP {status}).")
+        if status == 402:
+            if is_free_only_mode():
+                raise RuntimeError("Remote 3D worker reported payment required (blocked under FREE_ONLY_MODE=true).")
+            raise RuntimeError("Remote 3D worker reported payment required (HTTP 402).")
+        if status == 429:
+            reason_code, detail = _extract_remote_3d_error_info(resp)
+            is_busy = reason_code == "WORKER_BUSY" or ("busy" in detail.lower() and "quota" not in detail.lower())
+            code_tag = "WORKER_BUSY" if is_busy else (reason_code or "RATE_LIMITED")
+            msg = f"Remote 3D worker busy [{code_tag}]" if is_busy else f"Remote 3D worker rate-limited [{code_tag}]"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
+        if status >= 400 or status < 200:
+            reason_code, detail = _extract_remote_3d_error_info(resp)
+            tag = f"{status}/{reason_code}" if reason_code else f"{status}"
+            msg = f"Remote 3D worker failed (HTTP {tag})"
+            if detail:
+                msg = f"{msg}: {detail}"
+            raise RuntimeError(msg)
+
+        raw_bytes = _read_bounded_3d_response_bytes(resp, MAX_REMOTE_3D_OUTPUT_BYTES)
+        if not raw_bytes:
+            raise RuntimeError("Remote 3D worker returned an empty response body.")
+
+        ctype = headers_norm.get("content-type", "").lower()
+
+        if "application/json" in ctype or (not raw_bytes.startswith(b"glTF") and raw_bytes.lstrip().startswith(b"{")):
+            try:
+                payload = json.loads(raw_bytes.decode("utf-8"))
+            except Exception as jexc:
+                raise RuntimeError(f"Remote 3D worker returned invalid JSON response: {jexc}") from jexc
+
+            if not isinstance(payload, dict):
+                raise RuntimeError("Remote 3D worker JSON response must be an object.")
+            if payload.get("success") is False:
+                reason = sanitize_sensitive_text(str(payload.get("reason_code") or "").strip().upper())
+                err_txt = sanitize_sensitive_text(
+                    str(payload.get("error") or payload.get("detail") or "Remote 3D worker reported failure.")[:200]
+                )
+                raise RuntimeError(f"[{reason}] {err_txt}".strip() if reason else err_txt)
+
+            b64_val = payload.get("glb_base64")
+            if not isinstance(b64_val, str) or not b64_val.strip():
+                raise RuntimeError("Remote 3D worker JSON response missing 'glb_base64'.")
+            if "base64," in b64_val:
+                b64_val = b64_val.split("base64,", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(b64_val.strip(), validate=True)
+            except Exception as bexc:
+                raise RuntimeError("Remote 3D worker returned malformed base64 GLB payload.") from bexc
+            if not raw_bytes:
+                raise RuntimeError("Remote 3D worker decoded GLB payload is empty.")
+            if len(raw_bytes) > MAX_REMOTE_3D_OUTPUT_BYTES:
+                raise RuntimeError(
+                    f"Remote 3D worker decoded GLB exceeds maximum {MAX_REMOTE_3D_OUTPUT_BYTES // (1024 * 1024)}MB limit."
+                )
+
+        out_glb = temp_img_path.with_suffix(".remote.glb")
+        with open(out_glb, "wb") as f:
+            f.write(raw_bytes)
+        return str(out_glb)
+
+    except RuntimeError:
+        raise
+    except requests.Timeout as texc:
+        raise RuntimeError(f"Remote 3D worker timed out after {int(read_timeout)}s.") from texc
+    except requests.ConnectionError as cexc:
+        raise RuntimeError("Remote 3D worker is offline or unreachable.") from cexc
+    except Exception as exc:
+        raise RuntimeError(sanitize_sensitive_text(f"Remote 3D request failed: {exc}")) from exc
+    finally:
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 def _call_frogleo_neural_3d(temp_img_path: Path, hf_token: Optional[str], style: str) -> str:
@@ -1415,25 +1780,54 @@ def _call_hunyuan2_neural_3d(temp_img_path: Path, hf_token: Optional[str], chara
     return mesh_path
 
 
+def _is_temp_artifact_path(candidate: Path, uploads_dir: Path) -> bool:
+    """Returns True only when candidate resides inside ASTERIA's UPLOADS_DIR or OS temp directory."""
+    try:
+        resolved = candidate.resolve()
+        temp_roots = [uploads_dir.resolve(), Path(tempfile.gettempdir()).resolve()]
+        return any(resolved.is_relative_to(root) for root in temp_roots)
+    except Exception:
+        return False
+
+
 def reconstruct_neural_3d(
     photo_bytes: bytes,
     character_name: str,
     style: str = "stylized",
     extra_images: Optional[list] = None,
+    category: str = "human",
+    usage_context: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, str, Dict[str, Any]]:
     """
     Executes true image-to-3D neural reconstruction using the uploaded photo(s) as reference.
+    Tier 0: Eligible free / free-credit remote GPU workers (REMOTE_3D_INFERENCE_URL first, then
+            configured secondary workers) with health preflight & circuit-breaker protection.
+            Paid GPU workers are strictly blocked in Phase 4.2E.2.
     Tier 1: TRELLIS (true 360-degree AI-generated PBR textured 3D character mesh).
     Tier 2: Dedicated Hunyuan3D neural shape + silhouette-aligned texture fallback.
+    Tier 3: Secondary Hunyuan3D-2 HF fallback (requires HF_TOKEN).
     Raises RuntimeError if no neural GPU provider succeeds (never substitutes a template mesh).
     """
     if not photo_bytes or len(photo_bytes) < 100:
         raise ValueError("Valid photograph bytes are required for 3D neural reconstruction.")
 
-    hf_token = os.getenv("HF_TOKEN")
-    remote_url = os.getenv("REMOTE_3D_INFERENCE_URL")
+    from services.config import sanitize_sensitive_text
+    from services.gpu_orchestrator import (
+        BILLING_TIER_PAID,
+        build_default_gpu_registry,
+        classify_worker_failure,
+        get_gpu_router_state,
+        resolve_provider_token,
+    )
+    from services.storage_service import UPLOADS_DIR, record_gpu_usage
 
-    temp_dir = Path("backend/storage/uploads")
+    hf_token = os.getenv("HF_TOKEN")
+    registry = build_default_gpu_registry()
+    router = get_gpu_router_state()
+    thread_ctx = getattr(_USAGE_CONTEXT_LOCAL, "ctx", None)
+    u_ctx = usage_context if isinstance(usage_context, dict) else (thread_ctx if isinstance(thread_ctx, dict) else {})
+
+    temp_dir = Path(UPLOADS_DIR)
     temp_dir.mkdir(parents=True, exist_ok=True)
     ts = int(time.time() * 1000)
 
@@ -1446,62 +1840,194 @@ def reconstruct_neural_3d(
     temp_img_path = temp_img_paths[0]
 
     mesh_path: Optional[str] = None
+    gradio_temp_meshes: List[Path] = []
     engine_used = "neural_trellis_pbr"
-    errors = []
+    errors: List[str] = []
+    selected_provider_id = "unknown"
+    selected_billing_tier = "free"
+    selected_model_backend = "trellis"
+    selected_cost_usd: Optional[float] = 0.0
+    job_started_at = time.monotonic()
 
     try:
-        # Provider 0: Custom remote GPU bridge (if explicitly configured)
-        if remote_url:
-            try:
-                logger.info(f"Dispatching to custom REMOTE_3D_INFERENCE_URL: {remote_url}")
-                mesh_path = _call_remote_custom_gpu(remote_url, temp_img_path, style)
-                engine_used = "remote_custom_gpu"
-            except Exception as exc:
-                errors.append(f"Custom GPU bridge: {exc}")
-                logger.warning(f"Custom GPU bridge failed: {exc}")
+        # Provider Tier 0: Configured custom remote GPU workers (strictly free / free_credit only)
+        custom_workers = [
+            p for p in registry.list_providers()
+            if p.provider_type != "hf_zerogpu" and p.configured
+        ]
+        for worker in custom_workers:
+            if worker.billing_tier == BILLING_TIER_PAID or worker.requires_explicit_approval:
+                errors.append(f"{worker.provider_id}: Paid GPU execution disabled.")
+                continue
+
+            if not worker.url_valid:
+                err_txt = sanitize_sensitive_text(worker.url_error or "Worker URL is invalid.")
+                errors.append(f"Custom GPU bridge ({worker.provider_id}): {err_txt}")
+                logger.warning("Custom GPU worker %s skipped: %s", worker.provider_id, err_txt)
+                continue
+
+            preflight = router.preflight_check_worker(worker)
+            if not preflight.eligible:
+                skip_msg = sanitize_sensitive_text(f"{preflight.reason_code}: {preflight.reason}")
+                errors.append(f"Custom GPU bridge ({worker.provider_id}): {skip_msg}")
+                logger.info("Skipping custom GPU worker %s (%s)", worker.provider_id, skip_msg)
+                continue
+
+            preflight_caps = preflight.capabilities if isinstance(preflight.capabilities, dict) else {}
+            worker_model = str(
+                preflight_caps.get("model_backend")
+                or (worker.supported_models[0] if worker.supported_models else "trellis")
+            )
+            worker_token = resolve_provider_token(worker)
+
+            attempt = 0
+            while attempt < 2 and not mesh_path:
+                attempt += 1
+                attempt_start = time.monotonic()
+                try:
+                    logger.info("Dispatching to remote GPU worker '%s' (attempt %d)...", worker.provider_id, attempt)
+                    mesh_path = _call_remote_custom_gpu(
+                        worker.endpoint_url,
+                        temp_img_path,
+                        style,
+                        extra_images=all_image_bytes[1:4],
+                        category=category,
+                        worker_token=worker_token,
+                        timeout_seconds=worker.timeout_seconds,
+                    )
+                    router.record_success(worker.provider_id, capabilities=preflight_caps or None)
+                    engine_used = "remote_custom_gpu"
+                    selected_provider_id = worker.provider_id
+                    selected_billing_tier = worker.billing_tier
+                    selected_model_backend = worker_model
+                    selected_cost_usd = 0.0 if worker.billing_tier == "free" else None
+                    break
+                except Exception as exc:
+                    safe_exc = sanitize_sensitive_text(str(exc))
+                    failure_kind, retryable, is_busy, _ = classify_worker_failure(safe_exc)
+                    router.record_failure(
+                        worker.provider_id,
+                        failure_kind=failure_kind,
+                        error_msg=safe_exc,
+                        billing_tier=worker.billing_tier,
+                    )
+                    record_gpu_usage(
+                        {
+                            "job_id": u_ctx.get("job_id"),
+                            "user_id": u_ctx.get("user_id"),
+                            "provider_id": worker.provider_id,
+                            "billing_tier": worker.billing_tier,
+                            "model_backend": worker_model,
+                            "duration_seconds": time.monotonic() - attempt_start,
+                            "estimated_cost_usd": 0.0 if worker.billing_tier == "free" else None,
+                            "outcome": f"failed:{failure_kind}",
+                        }
+                    )
+                    errors.append(f"Custom GPU bridge ({worker.provider_id}): {safe_exc}")
+                    logger.warning("Custom GPU worker %s failed [%s]: %s", worker.provider_id, failure_kind, safe_exc)
+                    if is_busy or not retryable:
+                        break
+
+            if mesh_path:
+                break
 
         # Provider 1: Native 360° AI-Textured 3D Mascot Generator (trellis-community/TRELLIS)
         if not mesh_path:
             try:
                 logger.info(f"Dispatching 360° textured 3D mascot reconstruction to {TRELLIS_TEXTURED_SPACE}...")
                 mesh_path = _call_trellis_textured_3d(temp_img_paths, hf_token, style)
+                if mesh_path:
+                    gradio_temp_meshes.append(Path(mesh_path))
                 engine_used = "neural_trellis_360_pbr"
+                selected_provider_id = "hf_zerogpu_trellis"
+                selected_billing_tier = "free"
+                selected_model_backend = "trellis"
+                selected_cost_usd = 0.0
             except Exception as exc:
-                errors.append(f"{TRELLIS_TEXTURED_SPACE}: {exc}")
-                logger.warning(f"TRELLIS 360° textured reconstruction unavailable: {exc}")
+                safe_exc = sanitize_sensitive_text(str(exc))
+                errors.append(f"{TRELLIS_TEXTURED_SPACE}: {safe_exc}")
+                logger.warning(f"TRELLIS 360° textured reconstruction unavailable: {safe_exc}")
 
         # Provider 2: Dedicated quota-free neural shape reconstruction (frogleo/Image-to-3D)
         if not mesh_path:
             try:
                 logger.info(f"Dispatching neural 3D shape reconstruction to {DEDICATED_NEURAL_SPACE}...")
                 mesh_path = _call_frogleo_neural_3d(temp_img_path, hf_token, style)
+                if mesh_path:
+                    gradio_temp_meshes.append(Path(mesh_path))
                 engine_used = "neural_hunyuan3d_dedicated"
+                selected_provider_id = "hf_zerogpu_frogleo"
+                selected_billing_tier = "free"
+                selected_model_backend = "hunyuan3d"
+                selected_cost_usd = 0.0
             except Exception as exc:
-                errors.append(f"{DEDICATED_NEURAL_SPACE}: {exc}")
-                logger.warning(f"Dedicated neural reconstruction failed: {exc}")
+                safe_exc = sanitize_sensitive_text(str(exc))
+                errors.append(f"{DEDICATED_NEURAL_SPACE}: {safe_exc}")
+                logger.warning(f"Dedicated neural reconstruction failed: {safe_exc}")
 
         # Provider 3: Secondary neural fallback (Tencent/Hunyuan3D-2)
         if not mesh_path and hf_token:
             try:
                 logger.info(f"Attempting secondary neural reconstruction on {SECONDARY_NEURAL_SPACE}...")
                 mesh_path = _call_hunyuan2_neural_3d(temp_img_path, hf_token, character_name, style)
+                if mesh_path:
+                    gradio_temp_meshes.append(Path(mesh_path))
                 engine_used = "neural_hunyuan3d_v2"
+                selected_provider_id = "hf_zerogpu_hunyuan2"
+                selected_billing_tier = "free"
+                selected_model_backend = "hunyuan3d"
+                selected_cost_usd = 0.0
             except Exception as exc:
-                errors.append(f"{SECONDARY_NEURAL_SPACE}: {exc}")
-                logger.warning(f"Secondary neural reconstruction failed: {exc}")
+                safe_exc = sanitize_sensitive_text(str(exc))
+                errors.append(f"{SECONDARY_NEURAL_SPACE}: {safe_exc}")
+                logger.warning(f"Secondary neural reconstruction failed: {safe_exc}")
 
         if not mesh_path or not os.path.exists(mesh_path):
-            detail = "; ".join(errors) if errors else "No remote neural GPU worker responded."
+            detail = sanitize_sensitive_text("; ".join(errors)) if errors else "No remote neural GPU worker responded."
+            record_gpu_usage(
+                {
+                    "job_id": u_ctx.get("job_id"),
+                    "user_id": u_ctx.get("user_id"),
+                    "provider_id": "none",
+                    "billing_tier": "free",
+                    "model_backend": selected_model_backend,
+                    "duration_seconds": time.monotonic() - job_started_at,
+                    "estimated_cost_usd": 0.0,
+                    "outcome": "failed",
+                }
+            )
             raise RuntimeError(
                 f"Neural 3D reconstruction failed — refusing to substitute a generic template mesh. ({detail})"
             )
 
         logger.info(f"Neural 3D asset acquired via {engine_used} ({os.path.getsize(mesh_path)} bytes). Exporting GLB...")
         glb_bytes, mesh_stats = _apply_neural_texture_and_export_glb(mesh_path, photo_bytes, style=style)
+        elapsed_s = time.monotonic() - job_started_at
+        record_gpu_usage(
+            {
+                "job_id": u_ctx.get("job_id"),
+                "user_id": u_ctx.get("user_id"),
+                "provider_id": selected_provider_id,
+                "billing_tier": selected_billing_tier,
+                "model_backend": selected_model_backend,
+                "duration_seconds": elapsed_s,
+                "estimated_cost_usd": selected_cost_usd,
+                "outcome": "completed",
+            }
+        )
+        mesh_stats["provider_id"] = selected_provider_id
+        mesh_stats["billing_tier"] = selected_billing_tier
+        mesh_stats["model_backend"] = selected_model_backend
+        mesh_stats["gpu_duration_seconds"] = round(elapsed_s, 3)
+        mesh_stats["estimated_cost_usd"] = selected_cost_usd
         return glb_bytes, engine_used, mesh_stats
 
     finally:
-        for cleanup_path in temp_img_paths + [temp_img_path.with_suffix(".remote.glb")]:
+        cleanup_targets = list(temp_img_paths) + [temp_img_path.with_suffix(".remote.glb")]
+        for gp in gradio_temp_meshes:
+            if _is_temp_artifact_path(gp, temp_dir):
+                cleanup_targets.append(gp)
+        for cleanup_path in cleanup_targets:
             try:
                 if cleanup_path.exists():
                     cleanup_path.unlink()
@@ -1518,6 +2044,7 @@ def generate_character_3d(
     style: str = "stylized",
     category_override: Optional[str] = None,
     extra_images: Optional[list] = None,
+    usage_context: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, Dict[str, Any]]:
     """
     Executes the True Image-to-Mascot 3D Generation Pipeline:
@@ -1542,6 +2069,8 @@ def generate_character_3d(
         character_name=character_name,
         style=style,
         extra_images=extra_images,
+        category=category,
+        usage_context=usage_context,
     )
 
     # Strict geometric and volumetric validation
@@ -1555,6 +2084,9 @@ def generate_character_3d(
         "category_display": subject_info["category_display"],
         "is_fullbody": is_fullbody,
         "engine_used": engine_used,
+        "provider_id": mesh_stats.get("provider_id"),
+        "billing_tier": mesh_stats.get("billing_tier"),
+        "model_backend": mesh_stats.get("model_backend"),
         "texture_mode": mesh_stats.get("texture_mode", "ai_multiview_pbr"),
         "num_vertices": mesh_stats["num_vertices"],
         "num_triangles": mesh_stats["num_triangles"],

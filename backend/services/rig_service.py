@@ -31,7 +31,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from services.config import get_env_var, get_rig_config, sanitize_sensitive_text
 from services.universal_3d_engine import inspect_glb_rig_capabilities, validate_glb_geometry
@@ -636,6 +636,19 @@ def _fallback_result(
     }
 
 
+def _emit_rig_stage(
+    stage_callback: Optional[Callable[[str, str], None]],
+    stage_key: str,
+    message: str,
+) -> None:
+    if not callable(stage_callback):
+        return
+    try:
+        stage_callback(stage_key, sanitize_sensitive_text(message))
+    except Exception:
+        pass
+
+
 def process_rig_stage(
     glb_bytes: bytes,
     character_name: str = "Character",
@@ -644,14 +657,16 @@ def process_rig_stage(
     is_fullbody: bool = True,
     landmarks: Optional[Dict[str, Any]] = None,
     require_geometry_validation: bool = True,
+    stage_callback: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Integration boundary prepared for generation_service.py ('preparing_rig' stage).
+    Integration boundary wired into generation_service.py ('preparing_rig' -> 'rigging' -> 'validating_rig').
 
     Inspects input GLB bytes, checks eligibility and rigging configuration, executes
-    any injected rig adapter, verifies output capabilities honestly, and falls back
+    any active rig adapter, verifies output capabilities honestly, and falls back
     to preserving the original GLB bytes whenever rigging is disabled or unavailable.
     """
+    _emit_rig_stage(stage_callback, "preparing_rig", "Inspecting 3D GLB structure and rigging readiness...")
     caps = inspect_glb_rig_capabilities(glb_bytes)
     if not caps.get("valid_glb"):
         return _fallback_result(
@@ -676,6 +691,7 @@ def process_rig_stage(
 
     # Never claim rigged unless confirmed by actual GLB inspection
     if caps.get("has_skeleton") and caps.get("has_skin_weights"):
+        _emit_rig_stage(stage_callback, "validating_rig", "Verified existing skeleton and skin weights on 3D mesh.")
         return {
             "glb_bytes": glb_bytes,
             "rigged": True,
@@ -689,6 +705,7 @@ def process_rig_stage(
 
     clean_cat = (category or "human").strip().lower()
     if clean_cat not in HUMANOID_ELIGIBLE_CATEGORIES:
+        _emit_rig_stage(stage_callback, "validating_rig", f"Humanoid rigging skipped for category '{clean_cat}'; static GLB preserved.")
         return _fallback_result(
             glb_bytes,
             RIG_STATUS_UNSUPPORTED_TOPOLOGY,
@@ -698,6 +715,7 @@ def process_rig_stage(
 
     cfg = get_rig_config()
     if not cfg["rigging_enabled"]:
+        _emit_rig_stage(stage_callback, "validating_rig", "Optional rigging disabled; static GLB preserved.")
         return _fallback_result(
             glb_bytes,
             RIG_STATUS_DISABLED,
@@ -712,6 +730,7 @@ def process_rig_stage(
     if adapter is None:
         if cfg["remote_worker_configured"]:
             if not cfg["remote_worker_valid"]:
+                _emit_rig_stage(stage_callback, "validating_rig", "Remote rigging worker URL invalid; static GLB preserved.")
                 return _fallback_result(
                     glb_bytes,
                     RIG_STATUS_WORKER_OFFLINE,
@@ -721,6 +740,7 @@ def process_rig_stage(
                     backend_used="remote_rig_worker",
                 )
             if not cfg["has_remote_token"]:
+                _emit_rig_stage(stage_callback, "validating_rig", "Remote rigging worker token missing; static GLB preserved.")
                 return _fallback_result(
                     glb_bytes,
                     RIG_STATUS_FAILED,
@@ -737,6 +757,7 @@ def process_rig_stage(
         elif cfg["blender_found"] and cfg["blender_executable"]:
             adapter = BlenderSubprocessRigAdapter(cfg["blender_executable"])
         else:
+            _emit_rig_stage(stage_callback, "validating_rig", "No rigging worker configured; static GLB preserved.")
             return _fallback_result(
                 glb_bytes,
                 RIG_STATUS_BLENDER_NOT_FOUND,
@@ -745,6 +766,7 @@ def process_rig_stage(
             )
 
     try:
+        _emit_rig_stage(stage_callback, "rigging", f"Rigging humanoid 3D mesh via {adapter.adapter_id}...")
         candidate_bytes = adapter.rig_glb(
             glb_bytes=glb_bytes,
             character_name=character_name,
@@ -753,6 +775,7 @@ def process_rig_stage(
             landmarks=landmarks,
             timeout_seconds=cfg["timeout_seconds"],
         )
+        _emit_rig_stage(stage_callback, "validating_rig", "Validating rigged GLB skeleton, skin weights, and geometry...")
         out_caps = inspect_glb_rig_capabilities(candidate_bytes)
         if not out_caps.get("valid_glb"):
             return _fallback_result(

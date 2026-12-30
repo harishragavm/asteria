@@ -55,26 +55,55 @@ def get_image_dimensions(data: bytes) -> Tuple[int, int, str]:
 
 
 def _decode_bgr_for_analysis(file_bytes: bytes) -> Tuple[Optional[np.ndarray], bool]:
-    """Decodes uploaded bytes via OpenCV/Pillow into BGR and reports alpha presence."""
-    nparr = np.frombuffer(file_bytes, np.uint8)
-    img = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
-    if img is None:
-        try:
-            with Image.open(io.BytesIO(file_bytes)) as pil_im:
-                has_alpha = pil_im.mode in ("RGBA", "LA")
-                rgb = pil_im.convert("RGB")
-                return cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR), has_alpha
-        except Exception:
-            return None, False
+    """Decodes uploaded bytes via Pillow integrity verification + OpenCV into BGR and reports alpha presence."""
+    alpha_mask: Optional[np.ndarray] = None
+    try:
+        with Image.open(io.BytesIO(file_bytes)) as pil_im:
+            pil_im.load()
+            has_alpha = pil_im.mode in ("RGBA", "LA", "PA")
+            if has_alpha:
+                rgba = pil_im.convert("RGBA")
+                arr = np.array(rgba)
+                alpha_mask = (arr[:, :, 3] > 16).astype(np.uint8)
+                rgb = arr[:, :, :3]
+            else:
+                rgb = np.array(pil_im.convert("RGB"))
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            return bgr, has_alpha
+    except Exception:
+        return None, False
 
-    has_alpha = (img.ndim == 3 and img.shape[2] == 4)
-    if has_alpha:
-        bgr = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
-    elif img.ndim == 2:
-        bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    else:
-        bgr = img
-    return bgr, has_alpha
+
+def _extract_alpha_mask(file_bytes: bytes) -> Optional[np.ndarray]:
+    """Extracts a foreground mask from non-transparent pixels when an image has an alpha channel."""
+    try:
+        with Image.open(io.BytesIO(file_bytes)) as pil_im:
+            if pil_im.mode not in ("RGBA", "LA", "PA"):
+                return None
+            rgba = pil_im.convert("RGBA")
+            arr = np.array(rgba)
+            return (arr[:, :, 3] > 16).astype(np.uint8)
+    except Exception:
+        return None
+
+
+def _extract_dominant_hex_palette(bgr: np.ndarray, mask: Optional[np.ndarray] = None, max_colors: int = 3) -> List[str]:
+    """Extracts a lightweight dominant hex color palette from the subject without GPU/ML models."""
+    try:
+        small = cv2.resize(bgr, (48, 48), interpolation=cv2.INTER_AREA)
+        pixels = small.reshape(-1, 3)
+        if mask is not None:
+            m_small = cv2.resize(mask, (48, 48), interpolation=cv2.INTER_NEAREST).reshape(-1)
+            fg = pixels[m_small > 0]
+            if fg.size >= 15:
+                pixels = fg
+        if pixels.size == 0:
+            return []
+        med = np.median(pixels, axis=0).astype(int)
+        b, g, r = int(med[0]), int(med[1]), int(med[2])
+        return [f"#{r:02X}{g:02X}{b:02X}"][:max_colors]
+    except Exception:
+        return []
 
 
 def _compute_sharpness_metrics(
@@ -127,6 +156,7 @@ def _compute_exposure_and_contrast(
     bgr: np.ndarray,
     subject_mask: Optional[np.ndarray] = None,
     face_box: Optional[Tuple[int, int, int, int]] = None,
+    stylized_character: bool = False,
 ) -> Dict[str, Any]:
     """
     Computes brightness and contrast from decoded HSV luminance (V-channel),
@@ -169,11 +199,19 @@ def _compute_exposure_and_contrast(
         or face_luma < QUALITY_THRESHOLDS["underexposed_luma_max"]
         or (p95 < 75.0 and clipped_black > 0.50)
     )
-    is_overexposed = bool(
-        mean_luma > QUALITY_THRESHOLDS["overexposed_luma_min"]
-        or face_luma > QUALITY_THRESHOLDS["overexposed_luma_min"]
-        or (max(clipped_white, face_clipped_white) > QUALITY_THRESHOLDS["overexposed_clipped_ratio"] and std_luma < 42.0)
-    )
+    if stylized_character:
+        # AI anime/cartoon/3D renders commonly use bright stylized skin tones & highlights
+        # against clean studio backdrops; only reject when foreground tonal range is washed out.
+        is_overexposed = bool(
+            mean_luma > 240.0
+            or (clipped_white > 0.65 and std_luma < 32.0)
+        )
+    else:
+        is_overexposed = bool(
+            mean_luma > QUALITY_THRESHOLDS["overexposed_luma_min"]
+            or face_luma > QUALITY_THRESHOLDS["overexposed_luma_min"]
+            or (max(clipped_white, face_clipped_white) > QUALITY_THRESHOLDS["overexposed_clipped_ratio"] and std_luma < 42.0)
+        )
     is_low_contrast = bool(
         std_luma < QUALITY_THRESHOLDS["low_contrast_std_min"]
         or dyn_range < QUALITY_THRESHOLDS["low_contrast_range_min"]
@@ -203,12 +241,18 @@ def _compute_exposure_and_contrast(
     }
 
 
-def analyze_image_quality(file_bytes: bytes, filename: str, mime_type: str = "image/jpeg") -> Dict[str, Any]:
+def analyze_image_quality(
+    file_bytes: bytes,
+    filename: str,
+    mime_type: str = "image/jpeg",
+    upload_mode: str = "photo",
+) -> Dict[str, Any]:
     """
-    Phase 2 Image Intelligence pipeline:
+    Phase 2 & Phase 4.1 Image Intelligence pipeline:
     - Decoded pixel quality analysis (resolution, blur, exposure, contrast)
     - CNN + landmark face inspection (presence, multiplicity, orientation, cropping)
     - MediaPipe BlazePose ONNX framing classification (portrait, full_body, partial_body, unknown)
+    - Stylized AI character silhouette awareness (anime/cartoon/3D renders for direct 3D mode)
     - Subject segmentation mask refinement
     Returns unified schema plus backward-compatible keys for studioService & CharacterCreatorModal.
     """
@@ -220,6 +264,10 @@ def analyze_image_quality(file_bytes: bytes, filename: str, mime_type: str = "im
         issues.append(f"File size ({size_bytes / (1024 * 1024):.1f}MB) exceeds 15MB limit.")
     elif size_bytes < QUALITY_THRESHOLDS["min_file_size_bytes"]:
         issues.append("File is corrupt or too small (< 5KB).")
+
+    declared_mime = (mime_type or "").split(";")[0].strip().lower()
+    if declared_mime and declared_mime not in SUPPORTED_FORMATS:
+        issues.append(f"Unsupported MIME type ({declared_mime}). Please upload JPG, JPEG, PNG, or WebP.")
 
     width, height, detected_format = get_image_dimensions(file_bytes)
     bgr, has_alpha = _decode_bgr_for_analysis(file_bytes)
@@ -301,17 +349,176 @@ def analyze_image_quality(file_bytes: bytes, filename: str, mime_type: str = "im
             f"Resolution {width}x{height} is acceptable, though 512x512+ yields sharper mascot textures."
         )
 
+    raw_mode = str(upload_mode or "photo").strip().lower()
+    if raw_mode == "2d_companion":
+        normalized_mode = "2d_companion"
+    elif raw_mode == "ai_character":
+        normalized_mode = "ai_character"
+    else:
+        normalized_mode = "photo"
+
+    if normalized_mode == "2d_companion":
+        alpha_mask = _extract_alpha_mask(file_bytes) if has_alpha else None
+        if alpha_mask is not None and not np.any(alpha_mask > 0):
+            issues.append("Transparent image has no visible pixels. Please upload a visible 2D character sprite.")
+
+        sharpness_score, is_blurry, lap_var = _compute_sharpness_metrics(bgr)
+        exp_metrics = _compute_exposure_and_contrast(
+            bgr,
+            subject_mask=alpha_mask,
+            stylized_character=True,
+        )
+        brightness_score = exp_metrics["brightness_score"]
+        contrast_score = exp_metrics["contrast_score"]
+        is_underexposed = exp_metrics["is_underexposed"]
+        is_overexposed = exp_metrics["is_overexposed"]
+        is_low_contrast = exp_metrics["is_low_contrast"]
+
+        is_valid = len(issues) == 0
+        if not is_valid:
+            quality_status = "poor"
+        elif warnings or is_low_contrast or sharpness_score < 60:
+            quality_status = "acceptable"
+        else:
+            quality_status = "good"
+
+        overall_score = int(
+            0.40 * sharpness_score
+            + 0.30 * brightness_score
+            + 0.20 * contrast_score
+            + (10 if is_valid else 0)
+        )
+
+        recommendation = (
+            issues[0]
+            if not is_valid
+            else "2D companion image accepted. Ready for lightweight 2D companion studio."
+        )
+        validation_messages = issues + warnings
+        palette = _extract_dominant_hex_palette(bgr, mask=alpha_mask)
+        fg_ratio = round(float(np.mean(alpha_mask > 0)), 3) if alpha_mask is not None else 1.0
+
+        return {
+            "valid": is_valid,
+            "image_type": "2D_COMPANION",
+            "dimensions": {"width": width, "height": height},
+            "file_size": size_bytes,
+            "face_analysis": {
+                "face_detected": False,
+                "multiple_faces": False,
+                "face_count": 0,
+                "landmarks_available": False,
+                "head_orientation": "unknown",
+                "face_size_ratio": 0.0,
+                "face_position": "unknown",
+                "partially_visible": False,
+                "face_too_small": False,
+                "face_cropped": False,
+            },
+            "body_analysis": {
+                "classification": "2D_COMPANION",
+                "head_visible": True,
+                "shoulders_visible": False,
+                "torso_visible": False,
+                "hips_visible": False,
+                "knees_visible": False,
+                "ankles_visible": False,
+                "legs_visible": False,
+                "pose_confidence": 0.0,
+            },
+            "quality_analysis": {
+                "sharpness_score": sharpness_score,
+                "brightness_score": brightness_score,
+                "contrast_score": contrast_score,
+                "is_blurry": is_blurry,
+                "is_overexposed": is_overexposed,
+                "is_underexposed": is_underexposed,
+                "is_low_contrast": is_low_contrast,
+                "quality_status": quality_status,
+                "validation_messages": validation_messages,
+            },
+            "segmentation_analysis": {
+                "status": "alpha_preserved" if has_alpha else "not_required",
+                "method": "alpha_channel" if has_alpha else "none_2d",
+                "foreground_ratio": fg_ratio,
+                "subject_isolated": bool(has_alpha),
+                "background_leakage": False,
+                "warning": None,
+            },
+            "recommendation": recommendation,
+            "is_valid": is_valid,
+            "width": width,
+            "height": height,
+            "file_size_bytes": size_bytes,
+            "mime_type": detected_format,
+            "filename": filename,
+            "has_alpha": has_alpha,
+            "quality_score": overall_score,
+            "subject_classification": {
+                "category": "2d_companion",
+                "category_display": "2D Companion Character",
+                "confidence": 1.0,
+                "is_fullbody": False,
+                "has_multiple_subjects": False,
+                "dominant_palette": palette,
+            },
+            "category": "2d_companion",
+            "category_display": "2D Companion Character",
+            "has_multiple_subjects": False,
+            "is_fullbody": False,
+            "dominant_palette": palette,
+            "metrics": {
+                "lighting_score": brightness_score,
+                "brightness_score": brightness_score,
+                "sharpness_score": sharpness_score,
+                "contrast_score": contrast_score,
+                "laplacian_variance": lap_var,
+                "resolution_check": (
+                    "Optimal"
+                    if (width >= QUALITY_THRESHOLDS["recommended_width"] and height >= QUALITY_THRESHOLDS["recommended_height"])
+                    else "Acceptable"
+                    if (width >= QUALITY_THRESHOLDS["min_width"] and height >= QUALITY_THRESHOLDS["min_height"])
+                    else "Too Low"
+                ),
+                "subject_detected": "2D Companion Character",
+                "image_type": "2D_COMPANION",
+                "head_orientation": "unknown",
+                "single_subject": True,
+                "has_multiple_subjects": False,
+            },
+            "issues": issues,
+            "warnings": warnings,
+            "feedback_summary": recommendation,
+        }
+
     # Subject, Face & Pose Analysis via reconstruction_engine
     from services.reconstruction_engine import analyze_subject, extract_subject_mask_with_status
     classification = analyze_subject(file_bytes)
     face_info = classification.get("face_info") or {}
     pose_info = classification.get("pose_info") or {}
+    silhouette_info = classification.get("character_silhouette") or {}
     pose_mask = pose_info.get("pose_mask")
 
     # Classify body framing independently of quality checks before evaluating segmentation ratio bounds
     face_detected = bool(face_info.get("face_detected", False))
+    cat = classification.get("category", "human")
+    is_transparent_mascot = bool(has_alpha and cat == "mascot")
+    is_stylized_character = bool(
+        silhouette_info.get("stylized_character_detected")
+        and (normalized_mode == "ai_character" or (silhouette_info.get("stylized_fullbody") and cat in ("cartoon", "mascot")))
+    )
+
     image_type = str(pose_info.get("classification", "UNKNOWN")).upper()
-    if image_type == "UNKNOWN" and face_detected:
+    pose_confidence = float(pose_info.get("pose_confidence", 0.0))
+    if (
+        silhouette_info.get("stylized_fullbody")
+        and (normalized_mode == "ai_character" or cat in ("cartoon", "mascot"))
+        and (image_type == "UNKNOWN" or (image_type == "PORTRAIT" and pose_confidence < 0.25))
+    ):
+        image_type = "FULL_BODY"
+    elif image_type == "UNKNOWN" and normalized_mode == "ai_character" and silhouette_info.get("stylized_character_detected"):
+        image_type = "PARTIAL_BODY"
+    elif image_type == "UNKNOWN" and face_detected:
         # Clear close-up face without detectable torso/shoulders is still a valid PORTRAIT
         image_type = "PORTRAIT"
 
@@ -325,7 +532,10 @@ def analyze_image_quality(file_bytes: bytes, filename: str, mime_type: str = "im
         bgr, face_box=face_info.get("primary_face_box")
     )
     exp_metrics = _compute_exposure_and_contrast(
-        bgr, subject_mask=subject_mask, face_box=face_info.get("primary_face_box")
+        bgr,
+        subject_mask=subject_mask,
+        face_box=face_info.get("primary_face_box"),
+        stylized_character=is_stylized_character,
     )
     brightness_score = exp_metrics["brightness_score"]
     contrast_score = exp_metrics["contrast_score"]
@@ -350,11 +560,13 @@ def analyze_image_quality(file_bytes: bytes, filename: str, mime_type: str = "im
 
     multiple_people = bool(multiple_faces or pose_info.get("multiple_people", False))
 
-    cat = classification.get("category", "human")
-    is_transparent_mascot = bool(has_alpha and cat == "mascot")
-
-    if not face_detected and not is_transparent_mascot:
-        issues.append("No detectable human face found. Please upload a clear front-facing portrait or full-body photo.")
+    if not face_detected and not is_transparent_mascot and not is_stylized_character:
+        if normalized_mode == "ai_character":
+            issues.append(
+                "Could not isolate a clear character figure. Upload a clean PNG or JPG character image against a plain or contrasting backdrop."
+            )
+        else:
+            issues.append("No detectable human face found. Please upload a clear front-facing portrait or full-body photo.")
     elif image_type == "UNKNOWN" and not is_transparent_mascot:
         pose_reason = pose_info.get("framing_notes") or "Pose landmarks were not clear enough."
         issues.append(f"Subject framing could not be classified ({pose_reason}) Please upload a clear portrait or full-body photograph.")
@@ -406,6 +618,12 @@ def analyze_image_quality(file_bytes: bytes, filename: str, mime_type: str = "im
     # Clear user recommendation
     if not is_valid:
         recommendation = issues[0]
+    elif normalized_mode == "ai_character":
+        recommendation = (
+            "AI character image accepted for direct image-to-3D conversion."
+            if image_type == "FULL_BODY"
+            else "AI character image accepted. Full-body character images produce the clearest complete 3D mascots."
+        )
     elif image_type == "PORTRAIT":
         recommendation = (
             "Portrait image accepted. A clear face/upper body was detected; "

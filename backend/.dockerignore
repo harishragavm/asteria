@@ -29,3 +29,6 @@ remote_rig_worker/
 # Logs & misc
 *.log
 *.tmp
+
+# Local test fixtures (backend/tests/)
+tests/

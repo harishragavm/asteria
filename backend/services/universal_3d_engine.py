@@ -57,8 +57,9 @@ def validate_glb_geometry(glb_bytes: bytes) -> bool:
     """
     Validates that a generated GLB model is structurally and geometrically sound:
     - Valid glTF 2.0 binary header
-    - Contains at least 800 vertices and 1,200 triangles
-    - Volumetric depth: Z-axis span >= 0.15 (proves genuine 3D depth, NOT a flat card)
+    - Aggregates geometry across all valid meshes and primitives
+    - Contains at least 800 vertices and 1,200 triangles total
+    - Volumetric depth: global Z-axis span >= 0.15 (proves genuine 3D depth, NOT a flat card)
     - Embedded mesh & texture/material presence
     Raises ValueError with actionable details if geometry is malformed.
     """
@@ -73,22 +74,70 @@ def validate_glb_geometry(glb_bytes: bytes) -> bool:
     if version != 2:
         raise ValueError(f"Unsupported glTF version: {version}. Expected version 2.")
 
-    json_len = struct.unpack("<I", glb_bytes[12:16])[0]
-    json_bytes = glb_bytes[20:20 + json_len]
-    gltf = json.loads(json_bytes.decode("utf-8"))
+    gltf, bin_length = _parse_glb_chunks(glb_bytes)
 
-    if "meshes" not in gltf or len(gltf["meshes"]) == 0:
+    meshes = gltf.get("meshes")
+    if not isinstance(meshes, list) or len(meshes) == 0:
         raise ValueError("GLB contains no 3D meshes.")
 
-    prim = gltf["meshes"][0]["primitives"][0]
-    if "indices" not in prim:
+    accessors = gltf.get("accessors") if isinstance(gltf.get("accessors"), list) else []
+    buffer_views = gltf.get("bufferViews") if isinstance(gltf.get("bufferViews"), list) else []
+
+    vert_count = 0
+    tri_count = 0
+    has_position_accessor = False
+    has_indexed_primitive = False
+    z_min: Optional[float] = None
+    z_max: Optional[float] = None
+
+    for mesh in meshes:
+        if not isinstance(mesh, dict):
+            continue
+        prims = mesh.get("primitives")
+        if not isinstance(prims, list):
+            continue
+        for prim in prims:
+            if not isinstance(prim, dict):
+                continue
+            attrs = prim.get("attributes")
+            if not isinstance(attrs, dict):
+                continue
+            pos_idx = attrs.get("POSITION")
+            if not _is_valid_accessor_index(pos_idx, accessors, buffer_views, bin_length, expected_type="VEC3"):
+                continue
+
+            has_position_accessor = True
+            pos_accessor = accessors[pos_idx]
+            prim_verts = int(pos_accessor["count"])
+            vert_count += prim_verts
+
+            idx_ref = prim.get("indices")
+            if _is_valid_accessor_index(idx_ref, accessors, buffer_views, bin_length, expected_type="SCALAR"):
+                has_indexed_primitive = True
+                tri_count += int(accessors[idx_ref]["count"]) // 3
+            elif idx_ref is None and prim.get("mode", 4) == 4 and prim_verts >= 3:
+                # Non-indexed triangle list (mode=4)
+                has_indexed_primitive = True
+                tri_count += prim_verts // 3
+
+            p_min = pos_accessor.get("min")
+            p_max = pos_accessor.get("max")
+            if (
+                isinstance(p_min, list)
+                and isinstance(p_max, list)
+                and len(p_min) >= 3
+                and len(p_max) >= 3
+            ):
+                pz0 = float(p_min[2])
+                pz1 = float(p_max[2])
+                z_min = pz0 if z_min is None else min(z_min, pz0)
+                z_max = pz1 if z_max is None else max(z_max, pz1)
+
+    if not has_position_accessor:
+        raise ValueError("GLB meshes contain no valid POSITION geometry accessor.")
+
+    if not has_indexed_primitive:
         raise ValueError("GLB primitive is missing triangle index accessor.")
-
-    idx_accessor = gltf["accessors"][prim["indices"]]
-    pos_accessor = gltf["accessors"][prim["attributes"]["POSITION"]]
-
-    vert_count = pos_accessor["count"]
-    tri_count = idx_accessor["count"] // 3
 
     if vert_count < 800:
         raise ValueError(f"Insufficient 3D vertex resolution ({vert_count} vertices, minimum 800 required).")
@@ -96,10 +145,8 @@ def validate_glb_geometry(glb_bytes: bytes) -> bool:
     if tri_count < 1200:
         raise ValueError(f"Insufficient polygonal density ({tri_count} triangles, minimum 1200 required).")
 
-    if "min" in pos_accessor and "max" in pos_accessor:
-        p_min = pos_accessor["min"]
-        p_max = pos_accessor["max"]
-        z_span = abs(p_max[2] - p_min[2])
+    if z_min is not None and z_max is not None:
+        z_span = abs(z_max - z_min)
         if z_span < 0.15:
             raise ValueError(f"Geometry lacks 3D volumetric depth (Z-span is only {z_span:.3f}). Model cannot be flat.")
 
