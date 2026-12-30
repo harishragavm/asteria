@@ -210,9 +210,9 @@ class TestTemplateCompanionCreation(unittest.TestCase):
                 json={"message": "Hey!", "character_id": char["id"]},
             )
             self.assertEqual(chat_res.status_code, 200, chat_res.text)
-            self.assertIn("Spidy", captured["system_prompt"])
+            self.assertIn("You are Spidy,", captured["system_prompt"])
             self.assertIn("Loyal", captured["system_prompt"])
-            self.assertNotIn("Harish", captured["system_prompt"])
+            self.assertIn("You are talking with your friend Harish", captured["system_prompt"])
 
             # Cross-user chat with another user's companion must be forbidden
             cross_res = self.client.post(

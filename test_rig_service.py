@@ -9,6 +9,7 @@ import json
 import os
 import struct
 import sys
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -135,6 +136,13 @@ def _make_rigged_fixture_glb(
 def test_real_static_and_legacy_glbs():
     print("=== 1. REAL LOCAL GLB INSPECTION TESTS ===")
     neural_path = BASE_DIR / "backend" / "storage" / "models" / "hunyuan_messi_textured.glb"
+    legacy_path = BASE_DIR / "backend" / "storage" / "models" / "test_messi_fullbody.glb"
+    missing = [str(p.relative_to(BASE_DIR)) for p in (neural_path, legacy_path) if not p.is_file()]
+    if missing:
+        raise unittest.SkipTest(
+            f"Optional local runtime GLB fixture(s) unavailable in clean worktree: {', '.join(missing)}"
+        )
+
     neural_bytes = neural_path.read_bytes()
     neural_sha = hashlib.sha256(neural_bytes).hexdigest()
 
@@ -152,7 +160,6 @@ def test_real_static_and_legacy_glbs():
     assert caps["supports_skeletal_animation"] is False
     assert hashlib.sha256(neural_path.read_bytes()).hexdigest() == neural_sha
 
-    legacy_path = BASE_DIR / "backend" / "storage" / "models" / "test_messi_fullbody.glb"
     legacy_caps = universal_3d_engine.inspect_glb_rig_capabilities(legacy_path.read_bytes())
     assert legacy_caps["valid_glb"] is True
     assert legacy_caps["has_skeleton"] is False
@@ -1045,7 +1052,10 @@ def test_generation_pipeline_rigging_wiring():
 
 
 if __name__ == "__main__":
-    test_real_static_and_legacy_glbs()
+    try:
+        test_real_static_and_legacy_glbs()
+    except unittest.SkipTest as skip_exc:
+        print(f"[SKIP] {skip_exc}")
     test_rigged_skin_weights_clips_and_morph_inspection()
     test_malformed_glb_handling()
     test_rig_config_and_fallbacks()
