@@ -1,0 +1,59 @@
+server {
+    listen ${PORT};
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Basic browser security headers
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    # Frontend Cloud Run health probe (independent of backend cold starts)
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "healthy\n";
+    }
+
+    # Same-origin proxy to ASTERIA FastAPI backend (supports SSE streaming, uploads, and HttpOnly cookies)
+    # Set BACKEND_API_URL at runtime without trailing slash (e.g. https://asteria-backend-xxx.a.run.app)
+    location /api/ {
+        proxy_pass ${BACKEND_API_URL};
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+
+        # Required for SSE (/api/v1/ai/chat/stream) and voice/concept uploads
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        client_max_body_size 30m;
+    }
+
+    # Immutable cache for Vite hashed bundles
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    # Companion PNG static assets
+    location /companions/ {
+        expires 1h;
+        add_header Cache-Control "public, max-age=3600";
+        try_files $uri =404;
+    }
+
+    # SPA fallback (never cache index.html aggressively so new deploys load immediately)
+    location / {
+        add_header Cache-Control "no-cache";
+        try_files $uri $uri/ /index.html;
+    }
+}

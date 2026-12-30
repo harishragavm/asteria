@@ -1,0 +1,31 @@
+# Secrets & environment files (never bake credentials into backend container image)
+.env
+.env.*
+!.env.example
+
+# Local virtual environments & Python caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local SQLite databases, JSON storage, and generated artifacts
+storage/
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+models/
+
+# Separate GPU/speech worker artifacts (deployed independently in later phases)
+workers/
+remote_3d_worker/
+remote_rig_worker/
+*.ipynb
+
+# Logs & misc
+*.log
+*.tmp

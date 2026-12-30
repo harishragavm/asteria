@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Build/dependency artifacts
+node_modules/
+dist/
+dist-ssr/
+
+# VCS, docs, tests, scripts, and backend files (isolated from frontend image)
+.git/
+.github/
+backend/
+deploy/CLOUD_RUN_DEPLOYMENT.md
+docs/
+venv/
+.venv/
+*.py
+*.mjs
+*.ps1
+*.db
+*.sqlite
+*.sqlite3
+*.log
