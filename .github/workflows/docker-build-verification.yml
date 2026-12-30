@@ -1,0 +1,186 @@
+name: Linux Docker Build & Container Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-docker-builds:
+    name: Build & Verify Backend + Frontend Images (Buildx)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout feature branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/linux-postgres-verification
+
+      - name: Verify Dockerfiles and context files
+        run: |
+          set -euo pipefail
+          test -f backend/Dockerfile
+          test -f backend/.dockerignore
+          test -f Dockerfile
+          test -f .dockerignore
+          test -f deploy/nginx/default.conf.template
+          git rev-parse HEAD
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image independently (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: backend/Dockerfile
+          push: false
+          load: true
+          tags: asteria-backend:ci
+
+      - name: Build frontend image independently (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          tags: asteria-frontend:ci
+
+      - name: Verify backend container security, fail-fast DB policy, PORT, CORS, and /health
+        run: |
+          set -euo pipefail
+          EPHEMERAL_JWT="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36))')"
+          echo "::add-mask::${EPHEMERAL_JWT}"
+
+          # 1. Confirm non-root user and zero leaked .env or local SQLite DB in image
+          IMG_USER="$(docker run --rm --entrypoint id asteria-backend:ci -un)"
+          echo "Backend image user: ${IMG_USER}"
+          test "${IMG_USER}" = "asteria"
+          docker run --rm --entrypoint sh asteria-backend:ci -c \
+            "test ! -f /app/.env && test ! -f /app/storage/asteria.db && test -d /app/storage"
+
+          # 2. Confirm production mode fails fast when DATABASE_URL is omitted (never falls back to SQLite)
+          set +e
+          FAIL_OUT="$(docker run --rm \
+            -e ASTERIA_ENV=production \
+            -e JWT_SECRET="${EPHEMERAL_JWT}" \
+            -e CORS_ALLOWED_ORIGINS="https://frontend.example.com" \
+            asteria-backend:ci 2>&1)"
+          FAIL_RC=$?
+          set -e
+          echo "Production-without-DATABASE_URL exit code: ${FAIL_RC}"
+          test "${FAIL_RC}" -ne 0
+          echo "${FAIL_OUT}" | grep -Fq "DATABASE_URL is required when ASTERIA_ENV=production"
+
+          # 3. Verify runtime PORT handling, /health endpoint, FREE_ONLY_MODE=true, and CORS headers
+          docker network create asteria-ci-net >/dev/null
+          docker run -d \
+            --name asteria-backend-ci \
+            --network asteria-ci-net \
+            -p 127.0.0.1:9090:9090 \
+            -e PORT=9090 \
+            -e ASTERIA_ENV=development \
+            -e FREE_ONLY_MODE=true \
+            -e JWT_SECRET="${EPHEMERAL_JWT}" \
+            -e CORS_ALLOWED_ORIGINS="https://frontend.example.com" \
+            asteria-backend:ci >/dev/null
+
+          python3 - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          url = "http://127.0.0.1:9090/health"
+          deadline = time.monotonic() + 30.0
+          body = None
+          while time.monotonic() < deadline:
+              try:
+                  with urllib.request.urlopen(url, timeout=3) as resp:
+                      assert resp.status == 200
+                      body = json.loads(resp.read().decode("utf-8"))
+                      break
+              except Exception:
+                  time.sleep(1)
+          assert body is not None, "Backend container failed to pass /health on PORT=9090."
+          assert body.get("status") == "healthy", body
+          assert body.get("free_only_mode") is True, body
+          print("Backend /health response:", json.dumps(body))
+
+          # Verify CORS header for configured frontend origin
+          req = urllib.request.Request(
+              url,
+              headers={"Origin": "https://frontend.example.com"},
+              method="GET",
+          )
+          with urllib.request.urlopen(req, timeout=5) as cors_resp:
+              allow_origin = cors_resp.headers.get("access-control-allow-origin")
+              assert allow_origin == "https://frontend.example.com", f"Unexpected CORS header: {allow_origin}"
+              print("Backend CORS verified:", allow_origin)
+          PY
+
+      - name: Verify frontend container assets, PORT, /healthz, SPA routing, and /api proxy
+        run: |
+          set -euo pipefail
+          # 1. Confirm backend source & .env were excluded and built Vite dist assets exist
+          docker run --rm --entrypoint sh asteria-frontend:ci -c \
+            "test ! -d /app/backend && test ! -f /usr/share/nginx/html/.env && test -f /usr/share/nginx/html/index.html && test -f /usr/share/nginx/html/favicon.svg && ls /usr/share/nginx/html/assets/*.js >/dev/null"
+
+          # 2. Start frontend nginx container on custom PORT=9091 proxying /api/ to backend container
+          docker run -d \
+            --name asteria-frontend-ci \
+            --network asteria-ci-net \
+            -p 127.0.0.1:9091:9091 \
+            -e PORT=9091 \
+            -e BACKEND_API_URL=http://asteria-backend-ci:9090 \
+            asteria-frontend:ci >/dev/null
+
+          python3 - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          health_url = "http://127.0.0.1:9091/healthz"
+          deadline = time.monotonic() + 20.0
+          healthy = False
+          while time.monotonic() < deadline:
+              try:
+                  with urllib.request.urlopen(health_url, timeout=3) as resp:
+                      text = resp.read().decode("utf-8").strip()
+                      if resp.status == 200 and text == "healthy":
+                          healthy = True
+                          break
+              except Exception:
+                  time.sleep(1)
+          assert healthy, "Frontend nginx container failed /healthz on PORT=9091."
+          print("Frontend /healthz: PASSED")
+
+          # Check root HTML, security headers, and SPA client route fallback
+          for route in ("/", "/studio/practice"):
+              with urllib.request.urlopen(f"http://127.0.0.1:9091{route}", timeout=5) as resp:
+                  assert resp.status == 200
+                  assert resp.headers.get("x-content-type-options") == "nosniff"
+                  html = resp.read().decode("utf-8")
+                  assert 'id="root"' in html
+          print("Frontend SPA routing & headers: PASSED")
+
+          # Verify nginx /api/ reverse proxy reaches backend FastAPI (returns 401 JSON without Bearer token)
+          try:
+              urllib.request.urlopen("http://127.0.0.1:9091/api/v1/characters", timeout=5)
+              raise AssertionError("Expected HTTP 401 from backend /api/v1/characters via nginx proxy.")
+          except urllib.error.HTTPError as exc:
+              assert exc.code == 401, f"Expected HTTP 401 from FastAPI via proxy, got {exc.code}"
+              payload = json.loads(exc.read().decode("utf-8"))
+              assert "detail" in payload
+              print("Frontend /api/ -> Backend reverse proxy verified (HTTP 401 JSON from FastAPI)")
+          PY
+
+      - name: Clean up local Docker CI containers and network
+        if: always()
+        run: |
+          docker rm -f asteria-frontend-ci asteria-backend-ci >/dev/null 2>&1 || true
+          docker network rm asteria-ci-net >/dev/null 2>&1 || true
