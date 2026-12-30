@@ -1,0 +1,404 @@
+name: Linux PostgreSQL 18 Live Integration (Disposable Neon Branch)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asteria-neon-disposable-pg18-integration
+  cancel-in-progress: false
+
+jobs:
+  live-pg18-integration:
+    name: Disposable Neon Branch PostgreSQL 18 Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout integration verification branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/linux-postgres-verification
+
+      - name: Verify integration runner file is present in checkout
+        run: |
+          set -euo pipefail
+          test -f test_postgres_live_integration.py
+          test -f backend/migrate_to_postgres.py
+          git rev-parse HEAD
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install minimal PostgreSQL integration dependencies
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          req_path = pathlib.Path("backend/requirements.txt")
+          prefixes = ("python-dotenv", "psycopg[binary]", "psycopg-pool", "pyjwt", "bcrypt")
+          minimal_reqs = [
+              line.strip()
+              for line in req_path.read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.strip().startswith("#") and line.strip().startswith(prefixes)
+          ]
+          assert len(minimal_reqs) == 5, (
+              f"Expected 5 integration packages in backend/requirements.txt, got {minimal_reqs}"
+          )
+          print("Installing minimal integration packages:", minimal_reqs)
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *minimal_reqs])
+          PY
+
+      - name: Provision and verify disposable Neon branch via Control Plane API
+        id: provision
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime
+          import json
+          import os
+          import secrets
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          PROJECT_ID = "flat-lake-57189456"
+          ORG_ID = "org-wandering-field-71084346"
+          REGION_ID = "aws-us-west-2"
+          BASELINE_BRANCH_NAME = "production"
+          PROTECTED_BRANCH_NAMES = frozenset({"main", "prod", "production", "master"})
+          API_BASE = "https://console.neon.tech/api/v2"
+
+          api_key = (os.environ.get("NEON_API_KEY") or "").strip()
+          if not api_key:
+              print("::error::GitHub Actions secret NEON_API_KEY is required.")
+              sys.exit(1)
+
+          gh_env_path = os.environ.get("GITHUB_ENV")
+          if not gh_env_path:
+              print("::error::GITHUB_ENV path is unavailable.")
+              sys.exit(1)
+
+          def write_gh_env(pairs: dict[str, str]) -> None:
+              with open(gh_env_path, "a", encoding="utf-8") as fh:
+                  for key, val in pairs.items():
+                      clean_val = str(val)
+                      if "\n" in clean_val or "\r" in clean_val:
+                          raise RuntimeError(f"Refusing multiline value for {key}.")
+                      fh.write(f"{key}={clean_val}\n")
+
+          def api_request(method: str, path: str, payload: dict | None = None) -> dict:
+              url = f"{API_BASE}{path}"
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              headers = {
+                  "Authorization": f"Bearer {api_key}",
+                  "Accept": "application/json",
+                  "User-Agent": "asteria-pg18-ci-integration",
+              }
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read().decode("utf-8")
+                      return json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                  raise RuntimeError(f"Neon API {method} {path} returned HTTP {exc.code}: {err_body}") from exc
+
+          # 1. Verify exact Neon project metadata
+          proj_resp = api_request("GET", f"/projects/{PROJECT_ID}")
+          project = proj_resp.get("project") or {}
+          assert project.get("id") == PROJECT_ID, f"Unexpected project id: {project.get('id')}"
+          assert project.get("org_id") == ORG_ID, f"Unexpected org_id: {project.get('org_id')}"
+          assert project.get("region_id") == REGION_ID, f"Unexpected region_id: {project.get('region_id')}"
+          pg_ver = int(project.get("pg_version") or 0)
+          assert pg_ver == 18, f"Expected PostgreSQL 18 project, got pg_version={pg_ver}"
+          print(f"Verified Neon project: id={PROJECT_ID}, org={ORG_ID}, region={REGION_ID}, pg={pg_ver}")
+
+          # 2. Identify explicit 'production' baseline branch
+          branches_resp = api_request("GET", f"/projects/{PROJECT_ID}/branches")
+          existing_branches = branches_resp.get("branches") or []
+          existing_ids = {str(b.get("id") or "") for b in existing_branches}
+          baseline = next(
+              (b for b in existing_branches if b.get("name") == BASELINE_BRANCH_NAME),
+              None,
+          )
+          assert baseline is not None, f"Baseline branch '{BASELINE_BRANCH_NAME}' not found."
+          assert baseline.get("project_id") == PROJECT_ID
+          assert (baseline.get("default") is True) or (baseline.get("is_default") is True), (
+              "Expected baseline branch 'production' to be the project's default branch."
+          )
+          baseline_id = str(baseline["id"])
+
+          # 3. Create unique disposable schema-only branch with automatic expiration safety TTL
+          run_id = (os.environ.get("GITHUB_RUN_ID") or "local").strip()
+          attempt = (os.environ.get("GITHUB_RUN_ATTEMPT") or "1").strip()
+          branch_name = f"ci-pg18-it-{run_id}-{attempt}-{secrets.token_hex(4)}"
+          assert branch_name.lower() not in PROTECTED_BRANCH_NAMES
+          expires_at = (
+              datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)
+          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          create_payload = {
+              "branch": {
+                  "name": branch_name,
+                  "parent_id": baseline_id,
+                  "init_source": "schema-only",
+                  "protected": False,
+                  "expires_at": expires_at,
+              },
+              "endpoints": [
+                  {
+                      "type": "read_write",
+                  }
+              ],
+          }
+          created = api_request("POST", f"/projects/{PROJECT_ID}/branches", create_payload)
+          created_branch = created.get("branch") or {}
+          created_branch_id = str(created_branch.get("id") or "").strip()
+          if not created_branch_id.startswith("br-"):
+              raise RuntimeError(f"Neon did not return a valid branch id: {created_branch_id!r}")
+
+          # Persist created branch metadata immediately so if: always() cleanup runs even on verification failure.
+          write_gh_env(
+              {
+                  "CREATED_NEON_BRANCH_ID": created_branch_id,
+                  "EXPECTED_CREATED_BRANCH_NAME": branch_name,
+              }
+          )
+
+          assert created_branch_id not in existing_ids and created_branch_id != baseline_id
+          assert created_branch.get("project_id") == PROJECT_ID
+
+          def branch_is_default(branch_obj: dict) -> bool:
+              if "default" in branch_obj:
+                  return branch_obj["default"]
+              if "is_default" in branch_obj:
+                  return branch_obj["is_default"]
+              raise RuntimeError("Neon branch response omitted default/is_default boolean flag.")
+
+          assert branch_is_default(created_branch) is False, "Created branch unexpectedly marked default=true."
+          assert created_branch.get("protected") is False, "Created branch unexpectedly marked protected=true."
+          assert created_branch.get("name") == branch_name
+
+          # 4. Re-verify branch directly from Control Plane GET /branches/{branch_id}
+          branch_check = (api_request("GET", f"/projects/{PROJECT_ID}/branches/{created_branch_id}").get("branch") or {})
+          assert branch_check.get("id") == created_branch_id
+          assert branch_check.get("project_id") == PROJECT_ID
+          # Neon 'schema-only' branches may return parent_id=None (unlinked schema root) or baseline_id
+          assert branch_check.get("parent_id") in (baseline_id, None), (
+              f"Unexpected parent_id on disposable branch: {branch_check.get('parent_id')}"
+          )
+          assert branch_is_default(branch_check) is False
+          assert branch_check.get("protected") is False
+          assert (branch_check.get("name") or "").lower() not in PROTECTED_BRANCH_NAMES
+          assert branch_check.get("name") == branch_name
+
+          # 5. Retrieve and verify compute endpoint attached ONLY to this created branch
+          selected_ep = None
+          deadline = time.monotonic() + 90.0
+          while time.monotonic() < deadline:
+              ep_resp = api_request("GET", f"/projects/{PROJECT_ID}/branches/{created_branch_id}/endpoints")
+              endpoints = ep_resp.get("endpoints") or []
+              rw_eps = [ep for ep in endpoints if ep.get("type") == "read_write"]
+              if rw_eps:
+                  ep = rw_eps[0]
+                  assert ep.get("branch_id") == created_branch_id, "Endpoint does not belong to created branch."
+                  assert ep.get("project_id") == PROJECT_ID, "Endpoint belongs to wrong project."
+                  assert ep.get("region_id") == REGION_ID, f"Unexpected endpoint region: {ep.get('region_id')}"
+                  assert ep.get("disabled") is False, "Compute endpoint is disabled."
+                  state = str(ep.get("current_state") or "")
+                  if ep.get("host") and state in {"active", "idle"}:
+                      selected_ep = ep
+                      break
+              time.sleep(3)
+
+          if selected_ep is None:
+              raise RuntimeError("Timed out waiting for disposable Neon branch read_write compute endpoint.")
+
+          endpoint_id = str(selected_ep["id"])
+          endpoint_host = str(selected_ep["host"]).strip().lower()
+          assert endpoint_host.endswith(".neon.tech"), f"Unexpected Neon endpoint host: {endpoint_host}"
+
+          # 6. Resolve database & role cleanly from created branch metadata (or explicit branch list endpoints)
+          dbs = [d for d in (created.get("databases") or []) if d.get("branch_id") == created_branch_id]
+          if not dbs:
+              dbs = [
+                  d for d in (api_request("GET", f"/projects/{PROJECT_ID}/branches/{created_branch_id}/databases").get("databases") or [])
+                  if d.get("branch_id") == created_branch_id
+              ]
+          roles = [r for r in (created.get("roles") or []) if r.get("branch_id") == created_branch_id]
+          if not roles:
+              roles = [
+                  r for r in (api_request("GET", f"/projects/{PROJECT_ID}/branches/{created_branch_id}/roles").get("roles") or [])
+                  if r.get("branch_id") == created_branch_id
+              ]
+          if not dbs:
+              raise RuntimeError("Created branch returned no database metadata.")
+          db_obj = next((d for d in dbs if d.get("name") == "neondb"), dbs[0])
+          db_name = str(db_obj["name"]).strip()
+          role_name = str(db_obj.get("owner_name") or (roles[0]["name"] if roles else "")).strip()
+          if not db_name or not role_name:
+              raise RuntimeError("Created branch did not provide valid database_name and role_name.")
+
+          query = urllib.parse.urlencode(
+              {
+                  "branch_id": created_branch_id,
+                  "endpoint_id": endpoint_id,
+                  "database_name": db_name,
+                  "role_name": role_name,
+                  "pooled": "false",
+              }
+          )
+          uri_resp = api_request("GET", f"/projects/{PROJECT_ID}/connection_uri?{query}")
+          conn_uri = str(uri_resp.get("uri") or "").strip()
+          if not conn_uri:
+              raise RuntimeError("Neon getConnectionURI returned an empty URI.")
+
+          parsed = urllib.parse.urlsplit(conn_uri)
+          if (parsed.scheme or "").lower() not in {"postgresql", "postgres"}:
+              raise RuntimeError("Neon getConnectionURI returned non-PostgreSQL URI.")
+          if (parsed.hostname or "").strip().lower() != endpoint_host:
+              raise RuntimeError("Connection URI host does not match verified disposable endpoint host.")
+          if (parsed.path or "").lstrip("/").strip() != db_name:
+              raise RuntimeError("Connection URI database does not match verified database name.")
+
+          # Mask sensitive URI & embedded password immediately before persisting to GITHUB_ENV
+          print(f"::add-mask::{conn_uri}")
+          if parsed.password:
+              print(f"::add-mask::{parsed.password}")
+
+          # Ensure sslmode=require on the disposable test connection string
+          qparams = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+          if not qparams.get("sslmode"):
+              sep = "&" if parsed.query else "?"
+              conn_uri = f"{conn_uri}{sep}sslmode=require"
+              print(f"::add-mask::{conn_uri}")
+
+          # 7. Export integration environment variables ONLY after every Control Plane verification succeeded
+          write_gh_env(
+              {
+                  "ASTERIA_LIVE_PG_INTEGRATION_TEST": "true",
+                  "ASTERIA_CONFIRM_DISPOSABLE_TEST_DB": "true",
+                  "ASTERIA_ENV": "test",
+                  "DB_SSLMODE": "require",
+                  "NEON_DEV_DATABASE_URL": conn_uri,
+                  "NEON_DEV_EXPECTED_ENDPOINT": endpoint_host,
+                  "NEON_DEV_EXPECTED_DATABASE": db_name,
+                  "NEON_DEV_BRANCH": branch_name,
+                  "NEON_VERIFIED_PROVISIONED": "true",
+              }
+          )
+
+          print(
+              "Verified disposable Neon branch ready:",
+              f"branch_id={created_branch_id}, name={branch_name}, endpoint={endpoint_host}, db={db_name}",
+          )
+          PY
+
+      - name: Run live PostgreSQL 18 integration tests in isolated Python process
+        if: steps.provision.outcome == 'success' && env.NEON_VERIFIED_PROVISIONED == 'true'
+        run: |
+          set -euo pipefail
+          python -m unittest test_postgres_live_integration -v
+
+      - name: Delete disposable Neon branch created by this run
+        if: always()
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          PROJECT_ID = "flat-lake-57189456"
+          PROTECTED_BRANCH_NAMES = frozenset({"main", "prod", "production", "master"})
+          API_BASE = "https://console.neon.tech/api/v2"
+
+          branch_id = (os.environ.get("CREATED_NEON_BRANCH_ID") or "").strip()
+          expected_name = (os.environ.get("EXPECTED_CREATED_BRANCH_NAME") or "").strip()
+          if not branch_id:
+              print("No disposable Neon branch was created in this run; skipping cleanup.")
+              sys.exit(0)
+
+          api_key = (os.environ.get("NEON_API_KEY") or "").strip()
+          if not api_key:
+              print("::error::NEON_API_KEY missing during disposable branch cleanup.")
+              sys.exit(1)
+
+          if not branch_id.startswith("br-"):
+              print(f"::error::Refusing cleanup of malformed branch_id '{branch_id}'.")
+              sys.exit(1)
+
+          def api_call(method: str, path: str) -> tuple[int, dict]:
+              req = urllib.request.Request(
+                  f"{API_BASE}{path}",
+                  headers={
+                      "Authorization": f"Bearer {api_key}",
+                      "Accept": "application/json",
+                      "User-Agent": "asteria-pg18-ci-cleanup",
+                  },
+                  method=method,
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read().decode("utf-8")
+                      return resp.status, (json.loads(raw) if raw else {})
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode("utf-8", errors="replace")[:300]
+                  if exc.code == 404:
+                      return 404, {"error": body}
+                  raise RuntimeError(f"Neon API {method} {path} returned HTTP {exc.code}: {body}") from exc
+
+          # Verify exact branch safety properties right before deletion
+          status_get, get_data = api_call("GET", f"/projects/{PROJECT_ID}/branches/{branch_id}")
+          if status_get == 404:
+              print(f"Disposable Neon branch already absent (HTTP 404): branch_id={branch_id}")
+              sys.exit(0)
+
+          branch = get_data.get("branch") or {}
+          actual_name = str(branch.get("name") or "")
+          if branch.get("id") != branch_id:
+              raise RuntimeError("Branch ID mismatch during cleanup verification.")
+          if branch.get("project_id") != PROJECT_ID:
+              raise RuntimeError("Project ID mismatch during cleanup verification.")
+          if branch.get("default") is True or branch.get("is_default") is True or (
+              "default" not in branch and "is_default" not in branch
+          ):
+              raise RuntimeError("Refusing cleanup: target branch is default or missing default flag.")
+          if branch.get("protected") is not False:
+              raise RuntimeError("Refusing cleanup: target branch has protected != false.")
+          if actual_name.lower() in PROTECTED_BRANCH_NAMES:
+              raise RuntimeError(f"Refusing cleanup of protected branch name '{actual_name}'.")
+          if expected_name and actual_name != expected_name:
+              raise RuntimeError(
+                  f"Refusing cleanup: branch name '{actual_name}' does not match '{expected_name}'."
+              )
+
+          status_del, _ = api_call("DELETE", f"/projects/{PROJECT_ID}/branches/{branch_id}")
+          if status_del in (200, 202, 204, 404):
+              print(
+                  f"Disposable Neon branch cleanup PASSED: branch_id={branch_id}, "
+                  f"name={actual_name}, http_status={status_del}"
+              )
+          else:
+              raise RuntimeError(f"Unexpected HTTP {status_del} deleting disposable branch {branch_id}.")
+          PY

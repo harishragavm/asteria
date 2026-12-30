@@ -258,11 +258,33 @@ def get_connection_pool():
         return _POOL
 
 
+def _ensure_users_lower_email_unique_index(conn: Any) -> bool:
+    """
+    Creates unique index idx_users_lower_email on users(LOWER(email)) only when no
+    case-insensitive duplicate emails already exist. Never deletes or modifies user rows.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT LOWER(email) AS normalized_email, COUNT(*) AS cnt "
+            "FROM users GROUP BY LOWER(email) HAVING COUNT(*) > 1 LIMIT 1;"
+        )
+        dup_row = cur.fetchone()
+        if dup_row is not None:
+            logger.warning(
+                "[DB] Existing users table has case-insensitive duplicate emails; "
+                "skipped creating unique index idx_users_lower_email without modifying user rows."
+            )
+            return False
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email));")
+        return True
+
+
 def ensure_postgres_schema(conn: Any) -> None:
     """Applies additive, idempotent PostgreSQL schema DDL. Never runs data migration."""
     with conn.cursor() as cur:
         for stmt in _POSTGRES_SCHEMA_STATEMENTS:
             cur.execute(stmt)
+    _ensure_users_lower_email_unique_index(conn)
 
 
 def ensure_postgres_schema_once(conn: Any) -> None:

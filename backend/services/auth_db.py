@@ -21,7 +21,8 @@ from typing import Dict, Any, Optional, List
 import bcrypt
 import jwt
 
-from services.config import get_jwt_secret
+from services.config import get_jwt_secret, is_demo_seed_user_enabled, is_postgres_configured
+from services.database import pg_connection, pg_transaction
 
 # Storage paths
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -64,7 +65,37 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def init_db():
-    """Initializes the database schema and ensures default user records exist without overwriting."""
+    """Initializes the database schema and ensures default non-production demo account exists if empty."""
+    if is_postgres_configured():
+        with pg_transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS cnt FROM users;")
+                row = cur.fetchone()
+                count = int(row["cnt"]) if isinstance(row, dict) else int(row[0])
+                if count == 0 and is_demo_seed_user_enabled():
+                    default_id = f"usr_{uuid.uuid4().hex[:10]}"
+                    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    default_pwd_hash = hash_password("Password123!")
+                    cur.execute(
+                        """
+                        INSERT INTO users (id, name, email, hashed_password, role, auth_provider, created_at, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (email) DO NOTHING;
+                        """,
+                        (
+                            default_id,
+                            "Asteria Member",
+                            "user@asteria.app",
+                            default_pwd_hash,
+                            "Member",
+                            "email",
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    print("[Auth DB] Seeded default user account in PostgreSQL: user@asteria.app (Password123!)")
+        return
+
     conn = get_db_connection()
     try:
         with conn:
@@ -111,8 +142,8 @@ def init_db():
                 except Exception as e:
                     print(f"[Auth DB] Note: Could not import users.json: {e}")
 
-            # If still completely empty, seed the default Asteria user account
-            if count == 0:
+            # Only seed default demo account in non-production when demo seeding is enabled
+            if count == 0 and is_demo_seed_user_enabled():
                 default_id = f"usr_{uuid.uuid4().hex[:10]}"
                 now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 default_pwd_hash = hash_password("Password123!")
@@ -177,12 +208,24 @@ def format_user_dict(row: sqlite3.Row | Dict[str, Any]) -> Dict[str, Any]:
 
 def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
     """Retrieves a user row including hashed_password by email (case-insensitive)."""
+    clean_email = email.lower().strip()
+    if is_postgres_configured():
+        with pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, name, email, hashed_password, role, auth_provider, created_at, updated_at "
+                    "FROM users WHERE lower(email) = %s;",
+                    (clean_email,),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
         cursor.execute(
             "SELECT id, name, email, hashed_password, role, auth_provider, created_at, updated_at FROM users WHERE lower(email) = ?;",
-            (email.lower().strip(),)
+            (clean_email,)
         )
         row = cursor.fetchone()
         if not row:
@@ -194,6 +237,16 @@ def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
 
 def get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
     """Retrieves a sanitized public user object by user ID."""
+    if is_postgres_configured():
+        with pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, name, email, role, auth_provider, created_at FROM users WHERE id = %s;",
+                    (user_id,),
+                )
+                row = cur.fetchone()
+                return format_user_dict(row) if row else None
+
     conn = get_db_connection()
     try:
         cursor = conn.cursor()
@@ -225,25 +278,50 @@ def create_user(name: str, email: str, password: str, role: str = "Member") -> D
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     hashed_pwd = hash_password(password)
 
-    conn = get_db_connection()
-    try:
-        with conn:
-            conn.execute("""
-            INSERT INTO users (id, name, email, hashed_password, role, auth_provider, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
-            """, (
-                new_id,
-                clean_name,
-                clean_email,
-                hashed_pwd,
-                role,
-                "email",
-                now_iso,
-                now_iso
-            ))
-        sync_db_to_json(conn)
-    finally:
-        conn.close()
+    if is_postgres_configured():
+        try:
+            with pg_transaction() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO users (id, name, email, hashed_password, role, auth_provider, created_at, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (
+                            new_id,
+                            clean_name,
+                            clean_email,
+                            hashed_pwd,
+                            role,
+                            "email",
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "23505" or "unique" in str(exc).lower():
+                raise ValueError("An account with this email address already exists.") from exc
+            raise
+    else:
+        conn = get_db_connection()
+        try:
+            with conn:
+                conn.execute("""
+                INSERT INTO users (id, name, email, hashed_password, role, auth_provider, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """, (
+                    new_id,
+                    clean_name,
+                    clean_email,
+                    hashed_pwd,
+                    role,
+                    "email",
+                    now_iso,
+                    now_iso
+                ))
+            sync_db_to_json(conn)
+        finally:
+            conn.close()
 
     return {
         "id": new_id,
@@ -261,31 +339,50 @@ def authenticate_user(email_or_username: str, password: str) -> Optional[Dict[st
     Returns the sanitized public user dictionary on success, or None on failure.
     """
     clean_query = email_or_username.lower().strip()
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-        SELECT id, name, email, hashed_password, role, auth_provider, created_at, updated_at
-        FROM users
-        WHERE lower(email) = ? OR lower(name) = ?;
-        """, (clean_query, clean_query))
-        row = cursor.fetchone()
-        if not row:
-            return None
+    if is_postgres_configured():
+        with pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, name, email, hashed_password, role, auth_provider, created_at, updated_at
+                    FROM users
+                    WHERE lower(email) = %s OR lower(name) = %s;
+                    """,
+                    (clean_query, clean_query),
+                )
+                row = cur.fetchone()
+                user_data = dict(row) if row else None
+    else:
+        conn = get_db_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+            SELECT id, name, email, hashed_password, role, auth_provider, created_at, updated_at
+            FROM users
+            WHERE lower(email) = ? OR lower(name) = ?;
+            """, (clean_query, clean_query))
+            row = cursor.fetchone()
+            user_data = dict(row) if row else None
+        finally:
+            conn.close()
 
-        user_data = dict(row)
-        stored_hash = user_data["hashed_password"]
-
-        # Support common test passwords for the default seed user
-        if user_data["email"] == "user@asteria.app" and password in ["Password123!", "Asteria2026!", "password"]:
-            return format_user_dict(user_data)
-
-        if verify_password(password, stored_hash):
-            return format_user_dict(user_data)
-
+    if not user_data:
         return None
-    finally:
-        conn.close()
+
+    stored_hash = user_data["hashed_password"]
+
+    # Support common local-dev test passwords for the default seed user ONLY when demo seeding is enabled
+    if (
+        is_demo_seed_user_enabled()
+        and user_data["email"] == "user@asteria.app"
+        and password in ["Password123!", "Asteria2026!", "password"]
+    ):
+        return format_user_dict(user_data)
+
+    if verify_password(password, stored_hash):
+        return format_user_dict(user_data)
+
+    return None
 
 
 def create_access_token(user: Dict[str, Any]) -> str:
@@ -313,5 +410,6 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-# Initialize database on module import
-init_db()
+# Initialize SQLite database on module import in local fallback mode; PostgreSQL connects lazily or in app lifespan.
+if not is_postgres_configured():
+    init_db()
