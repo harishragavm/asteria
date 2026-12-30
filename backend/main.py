@@ -13,6 +13,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from services.config import (
+    get_cors_allowed_origins,
     is_free_only_mode,
     sanitize_sensitive_text,
     get_jwt_secret,
@@ -77,15 +78,10 @@ app = FastAPI(
     version="2.0.0"
 )
 
-# React frontend connection
+# React frontend connection (explicit allowlist; rejects wildcard '*' when credentials enabled)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:3000"
-    ],
+    allow_origins=get_cors_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
