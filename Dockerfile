@@ -30,6 +30,7 @@ ENV PORT=8080 \
 RUN rm -f /etc/nginx/conf.d/default.conf
 
 COPY --from=builder /app/dist /usr/share/nginx/html
+COPY deploy/nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY deploy/nginx/default.conf.template /etc/nginx/templates/default.conf.template
 
 EXPOSE 8080

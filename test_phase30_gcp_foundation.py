@@ -42,18 +42,38 @@ class TestPhase30GcpDeploymentFoundation(unittest.TestCase):
         dockerfile = (BASE_DIR / "Dockerfile").read_text(encoding="utf-8")
         dockerignore = (BASE_DIR / ".dockerignore").read_text(encoding="utf-8")
         nginx_conf = (BASE_DIR / "deploy" / "nginx" / "default.conf.template").read_text(encoding="utf-8")
+        sec_headers = (BASE_DIR / "deploy" / "nginx" / "security-headers.conf").read_text(encoding="utf-8")
 
         self.assertIn("FROM node:24-alpine AS builder", dockerfile)
         self.assertIn("npm ci", dockerfile)
         self.assertIn("npm run build", dockerfile)
         self.assertIn("FROM nginx:1.27-alpine AS runtime", dockerfile)
         self.assertIn("NGINX_ENVSUBST_FILTER=\"^(PORT|BACKEND_API_URL)$\"", dockerfile)
+        self.assertIn(
+            "COPY deploy/nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf",
+            dockerfile,
+        )
         self.assertIn("/healthz", dockerfile)
+
+        for expected_hdr in (
+            'add_header X-Content-Type-Options "nosniff" always;',
+            'add_header X-Frame-Options "SAMEORIGIN" always;',
+            'add_header Referrer-Policy "strict-origin-when-cross-origin" always;',
+        ):
+            self.assertIn(expected_hdr, sec_headers)
+
+        # Verify no location defining add_header drops server-level security headers
+        location_blocks = re.findall(r"location\s+[^{]+\{([^}]*)\}", nginx_conf, re.S)
+        self.assertGreaterEqual(len(location_blocks), 5)
+        for block in location_blocks:
+            if "add_header" in block:
+                self.assertIn("include /etc/nginx/snippets/security-headers.conf;", block)
 
         for excluded in (".env", "node_modules/", "dist/", "backend/", "*.py"):
             self.assertIn(excluded, dockerignore)
 
         self.assertIn("listen ${PORT};", nginx_conf)
+        self.assertIn("include /etc/nginx/snippets/security-headers.conf;", nginx_conf)
         self.assertIn("location = /healthz", nginx_conf)
         self.assertIn("proxy_pass ${BACKEND_API_URL};", nginx_conf)
         self.assertIn("proxy_ssl_server_name on;", nginx_conf)
