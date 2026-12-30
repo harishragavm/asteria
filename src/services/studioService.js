@@ -1,329 +1,85 @@
 /**
- * ASTERIA — 3D Character Studio Service Layer
+ * ASTERIA — Companion Studio Service Layer
  * Connects React frontend to FastAPI backend for:
- * - Image quality validation
- * - Consent and privacy confirmation
- * - Asynchronous 3D character generation
- * - Model streaming & Character persistence
+ * - Predefined companion template catalog retrieval
+ * - Per-user companion creation, listing, renaming, and deletion
+ * - Authenticated protected image loading (legacy uploaded 2D images)
+ * - Bilingual / Thanglish AI friend conversation
  */
 
 import { apiFetchBlob, apiRequest, getStoredToken } from './apiClient';
+import { hydrateCompanionCharacter } from '../utils/companionVoice';
+import { normalizeUserAvatar, resolveTwoCharacterIdentity } from '../utils/twoCharacterIdentity';
 
-const LOCAL_STORAGE_CHARS_KEY = 'asteria_user_characters';
-
-/**
- * Validates a reference photograph with the backend image analysis service.
- */
-export async function validateReferenceImage(file) {
-  try {
-    const formData = new FormData();
-    formData.append('file', file);
-
-    const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
-    const token = getStoredToken();
-    const headers = token ? { Authorization: `Bearer ${token}` } : {};
-    const response = await fetch(`${API_BASE_URL}/api/v1/studio/validate-image`, {
-      method: 'POST',
-      headers,
-      credentials: 'include',
-      body: formData
-    });
-
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({ detail: 'Image validation failed on backend.' }));
-      return { success: false, error: err.detail || 'Image validation failed on backend.' };
-    }
-
-    const result = await response.json();
-    return result;
-  } catch (e) {
-    console.warn('Backend image validation unreachable, using client-side analysis fallback:', e);
-    return analyzeImageClientSide(file);
-  }
-}
+const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || '';
+let cachedCompanionTemplates = [];
 
 /**
- * Client-side heuristic quality analysis when backend is starting up.
+ * Retrieves the five shared predefined companion templates from the backend catalog.
  */
-function analyzeImageClientSide(file) {
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const width = img.width;
-        const height = img.height;
-        const sizeBytes = file.size;
-
-        const isLowRes = width < 256 || height < 256;
-        const isOptimal = width >= 512 && height >= 512;
-
-        const lightingScore = 88;
-        const sharpnessScore = isLowRes ? 50 : 85;
-        const qualityScore = isLowRes ? 52 : isOptimal ? 92 : 78;
-
-        const warnings = [];
-        if (!isOptimal) {
-          warnings.push('Resolution is acceptable, but 512x512+ yields sharper 3D facial textures.');
-        }
-
-        const qualityStatus = isLowRes ? 'poor' : isOptimal ? 'good' : 'acceptable';
-        const recommendation = isLowRes
-          ? 'Resolution is too low (minimum 256x256). Please upload a clearer photo.'
-          : 'Basic offline image check passed. Connect backend for full face, pose, and blur analysis.';
-
-        resolve({
-          success: true,
-          analysis: {
-            valid: !isLowRes,
-            is_valid: !isLowRes,
-            image_type: 'UNKNOWN',
-            dimensions: { width, height },
-            width,
-            height,
-            file_size: sizeBytes,
-            file_size_bytes: sizeBytes,
-            mime_type: file.type || 'image/jpeg',
-            filename: file.name,
-            quality_score: qualityScore,
-            face_analysis: {
-              face_detected: !isLowRes,
-              multiple_faces: false,
-              face_count: !isLowRes ? 1 : 0,
-              landmarks_available: false,
-              head_orientation: 'unknown',
-              face_size_ratio: 0,
-              face_position: 'unknown'
-            },
-            body_analysis: {
-              classification: 'UNKNOWN',
-              head_visible: !isLowRes,
-              torso_visible: false,
-              legs_visible: false,
-              pose_confidence: 0.0
-            },
-            segmentation_analysis: {
-              status: 'unavailable',
-              method: 'none',
-              foreground_ratio: 0.0,
-              subject_isolated: false
-            },
-            quality_analysis: {
-              sharpness_score: sharpnessScore,
-              brightness_score: lightingScore,
-              contrast_score: 75,
-              is_blurry: false,
-              is_overexposed: false,
-              is_underexposed: false,
-              is_low_contrast: false,
-              quality_status: qualityStatus,
-              validation_messages: warnings
-            },
-            recommendation,
-            metrics: {
-              lighting_score: lightingScore,
-              brightness_score: lightingScore,
-              sharpness_score: sharpnessScore,
-              contrast_score: 75,
-              resolution_check: isOptimal ? 'Optimal' : isLowRes ? 'Too Low' : 'Acceptable',
-              face_visibility: 'Offline Preview',
-              single_subject: true
-            },
-            issues: isLowRes ? ['Image resolution is too low (minimum 256x256).'] : [],
-            warnings,
-            feedback_summary: recommendation,
-            data_url: e.target.result
-          }
-        });
-      };
-      img.src = e.target.result;
-    };
-    reader.readAsDataURL(file);
+export async function fetchCompanionTemplates() {
+  const res = await apiRequest('/api/v1/companions/templates', {
+    requiresAuth: false
   });
-}
-
-/**
- * Records explicit consent and privacy confirmation.
- */
-export async function submitConsentRecord(consentData) {
-  const res = await apiRequest('/api/v1/studio/consent', {
-    method: 'POST',
-    body: consentData,
-    requiresAuth: true
-  });
-  if (!res.error && res.data) {
-    return res.data;
-  }
-
-  if (res.status && res.status !== 0) {
+  if (!res.error && Array.isArray(res.data?.templates)) {
+    cachedCompanionTemplates = res.data.templates;
     return {
-      success: false,
-      error: res.error || 'Failed to record consent.'
+      success: true,
+      templates: res.data.templates,
+      error: null
     };
   }
-
-  // Offline fallback only when backend is unreachable
-  console.warn('Backend consent record endpoint unreachable, using local confirmation:', res.error);
-  return {
-    success: true,
-    consent_id: `cst_${Date.now()}_local`,
-    message: 'Consent confirmed locally.'
-  };
-}
-
-/**
- * Submits an asynchronous 3D digital human generation job to FastAPI.
- */
-export async function startCharacterGeneration(jobData) {
-  const res = await apiRequest('/api/v1/studio/generate', {
-    method: 'POST',
-    body: jobData,
-    requiresAuth: true
-  });
-
-  if (!res.error && res.data?.job_id) {
-    return res.data;
-  }
-
   return {
     success: false,
-    error: res.error || 'Failed to start 3D generation. Please ensure the backend server is running on port 8000.'
+    templates: [],
+    error: res.error || 'Unable to load companion templates. Please check backend connectivity.'
   };
 }
 
 /**
- * Polls real-time generation milestones.
+ * Creates a user-owned companion record from an allowlisted backend template_id
+ * and user-defined custom name.
  */
-export async function fetchJobStatus(jobId) {
-  const res = await apiRequest(`/api/v1/studio/jobs/${jobId}`, {
-    requiresAuth: true
-  });
-  if (!res.error && res.data) {
-    return res.data;
+export async function createCompanionFromTemplate({
+  templateId,
+  name,
+  language = 'Auto',
+  voice = 'Warm & Lifelike',
+  personality = null
+}) {
+  const cleanTemplateId = typeof templateId === 'string' ? templateId.trim() : '';
+  if (!cleanTemplateId) {
+    throw new Error('Please choose one of the five companions.');
   }
 
-  return {
-    success: false,
-    error: res.error || 'Unable to retrieve job status from backend server.'
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  if (!cleanName) {
+    throw new Error('Please enter a name for your companion.');
+  }
+  if (cleanName.length > 60) {
+    throw new Error('Companion name must be 60 characters or fewer.');
+  }
+
+  const payload = {
+    template_id: cleanTemplateId,
+    name: cleanName,
+    language: language || 'Auto',
+    voice: voice || 'Warm & Lifelike'
   };
+  if (typeof personality === 'string' && personality.trim()) {
+    payload.personality = personality.trim();
+  }
+
+  return persistCharacter(payload);
 }
 
 /**
- * Phase 3: Submits an asynchronous full-body 2D mascot concept generation job.
- */
-export async function startConceptGeneration(conceptRequest) {
-  const res = await apiRequest('/api/v1/studio/concepts/generate', {
-    method: 'POST',
-    body: conceptRequest,
-    requiresAuth: true
-  });
-
-  if (!res.error && res.data?.job_id) {
-    return res.data;
-  }
-
-  return {
-    success: false,
-    error: res.error || 'Failed to start mascot concept generation. Please verify backend connectivity.'
-  };
-}
-
-/**
- * Phase 3: Polls real-time concept generation progress and preview metadata.
- */
-export async function fetchConceptJobStatus(jobId) {
-  const res = await apiRequest(`/api/v1/studio/concepts/jobs/${jobId}`, {
-    requiresAuth: true
-  });
-  if (!res.error && res.data) {
-    return res.data;
-  }
-
-  return {
-    success: false,
-    error: res.error || 'Unable to retrieve concept generation status from backend.'
-  };
-}
-
-/**
- * Phase 3 / Phase A: Explicitly approves (or rejects) a generated concept and returns approval + saved character data.
- */
-export async function approveConceptRecord(conceptId, approved = true, options = null) {
-  const body = { approved };
-  if (typeof options === 'string') {
-    if (options.trim()) body.character_name = options.trim();
-  } else if (options && typeof options === 'object') {
-    if (options.characterName && options.characterName.trim()) {
-      body.character_name = options.characterName.trim();
-    }
-    if (options.language) body.language = options.language;
-    if (options.voice) body.voice = options.voice;
-    if (options.personality) body.personality = options.personality;
-  }
-
-  const res = await apiRequest(`/api/v1/studio/concepts/${conceptId}/approve`, {
-    method: 'POST',
-    body,
-    requiresAuth: true
-  });
-  if (!res.error && res.data?.concept) {
-    return res.data;
-  }
-
-  return {
-    success: false,
-    error: res.error || 'Failed to record concept approval status.',
-    status: res.status
-  };
-}
-
-/**
- * Phase A: Promotes an owned approved concept into a persisted user character record.
- */
-export async function saveConceptCharacter(conceptId, options = {}) {
-  const body = {};
-  if (options.characterName && options.characterName.trim()) {
-    body.character_name = options.characterName.trim();
-  }
-  if (options.language) body.language = options.language;
-  if (options.voice) body.voice = options.voice;
-  if (options.personality) body.personality = options.personality;
-
-  const res = await apiRequest(`/api/v1/studio/concepts/${conceptId}/save-character`, {
-    method: 'POST',
-    body,
-    requiresAuth: true
-  });
-  if (!res.error && res.data?.character) {
-    return res.data;
-  }
-
-  return {
-    success: false,
-    error: res.error || 'Failed to save character.',
-    status: res.status
-  };
-}
-
-/**
- * Phase A: Lists Phase 3 concept records owned by the authenticated user.
- */
-export async function fetchUserConcepts() {
-  const res = await apiRequest('/api/v1/studio/concepts', {
-    requiresAuth: true
-  });
-  if (!res.error && Array.isArray(res.data?.concepts)) {
-    return res.data.concepts;
-  }
-  return [];
-}
-
-/**
- * Phase A: Fetches a protected concept image using Bearer/cookie auth and returns a revocable object URL.
+ * Fetches a protected concept or uploaded 2D character image using Bearer/cookie auth
+ * and returns a revocable object URL.
  */
 export async function fetchProtectedConceptImageUrl(imageUrl) {
   if (!imageUrl) {
-    return { objectUrl: null, error: 'Missing concept image path.', status: 404, isObjectUrl: false };
+    return { objectUrl: null, error: 'Missing companion image path.', status: 404, isObjectUrl: false };
   }
   if (imageUrl.startsWith('data:') || imageUrl.startsWith('blob:')) {
     return { objectUrl: imageUrl, error: null, status: 200, isObjectUrl: false };
@@ -337,23 +93,19 @@ export async function fetchProtectedConceptImageUrl(imageUrl) {
 
   return {
     objectUrl: null,
-    error: res.error || 'Failed to load concept image.',
+    error: res.error || 'Failed to load companion image.',
     status: res.status,
     isObjectUrl: false
   };
 }
 
-/**
- * Phase B: Sends a conversational message to /api/v1/ai/chat.
- * Supports both default ASTERIA companion (no character_id) and owned saved characters.
- * Never fabricates a character_id or fallback AI reply.
- */
-export async function sendCompanionMessage({
+function buildChatRequestPayload({
   message,
   history = [],
   conversationId = null,
   character = null,
-  language = null
+  language = null,
+  conversationMode = null
 }) {
   const payload = {
     message,
@@ -364,18 +116,48 @@ export async function sendCompanionMessage({
     payload.conversation_id = conversationId;
   }
 
-  if (character?.id) {
+  if (conversationMode === 'two_character') {
+    payload.conversation_mode = 'two_character';
+    payload.character_name = 'ASTERIA';
+  } else if (character?.id && conversationMode !== 'default') {
+    payload.conversation_mode = 'saved_companion';
     payload.character_id = character.id;
     payload.character_name = character.name || undefined;
     payload.personality = character.personality || undefined;
   } else {
+    if (conversationMode === 'default') {
+      payload.conversation_mode = 'default';
+    }
     payload.character_name = 'ASTERIA';
   }
 
-  const resolvedLanguage = language || character?.language || undefined;
-  if (resolvedLanguage && resolvedLanguage !== 'Auto') {
+  const resolvedLanguage =
+    language || (payload.character_id ? character?.language : undefined) || undefined;
+  if (resolvedLanguage) {
     payload.language = resolvedLanguage;
   }
+  return payload;
+}
+
+/**
+ * Sends a conversational message to /api/v1/ai/chat using the owned companion record.
+ */
+export async function sendCompanionMessage({
+  message,
+  history = [],
+  conversationId = null,
+  character = null,
+  language = null,
+  conversationMode = null
+}) {
+  const payload = buildChatRequestPayload({
+    message,
+    history,
+    conversationId,
+    character,
+    language,
+    conversationMode
+  });
 
   const res = await apiRequest('/api/v1/ai/chat', {
     method: 'POST',
@@ -401,57 +183,178 @@ export async function sendCompanionMessage({
 }
 
 /**
- * Phase C: Retrieves sanitized concept provider priority & cooldown metadata.
+ * Streams a conversational reply over SSE from POST /api/v1/ai/chat/stream.
+ * Handles chunked frames, cancellation via AbortSignal, and safe error reporting.
  */
-export async function fetchConceptProviderStatuses() {
-  const res = await apiRequest('/api/v1/studio/concept-providers', {
-    requiresAuth: true
+export async function streamCompanionMessage({
+  message,
+  history = [],
+  conversationId = null,
+  character = null,
+  language = null,
+  conversationMode = null,
+  signal = undefined,
+  onStart = undefined,
+  onDelta = undefined,
+  onDone = undefined,
+  onError = undefined
+}) {
+  const payload = buildChatRequestPayload({
+    message,
+    history,
+    conversationId,
+    character,
+    language,
+    conversationMode
   });
-  if (!res.error && Array.isArray(res.data?.providers)) {
-    return res.data;
+
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream'
+  };
+  const token = getStoredToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
-  return { success: false, providers: [] };
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}/api/v1/ai/chat/stream`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify(payload),
+      signal
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      return { success: false, cancelled: true, error: null, data: null };
+    }
+    const msg = 'Unable to reach the AI conversation service. Please verify backend connectivity.';
+    onError?.({ detail: msg, status: 0 });
+    return { success: false, cancelled: false, error: msg, data: null, status: 0 };
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
+    const errJson = contentType.includes('application/json')
+      ? await response.json().catch(() => null)
+      : null;
+    const msg =
+      errJson?.detail ||
+      errJson?.message ||
+      `AI conversation service failed (HTTP ${response.status}).`;
+    onError?.({ detail: msg, status: response.status });
+    return { success: false, cancelled: false, error: msg, data: null, status: response.status };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalData = null;
+  let streamErr = null;
+
+  const dispatchFrame = (rawFrame) => {
+    const lines = rawFrame.split(/\r?\n/);
+    let eventName = 'message';
+    const dataLines = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(dataLines.join('\n'));
+    } catch {
+      return;
+    }
+
+    if (eventName === 'start') {
+      onStart?.(parsed);
+    } else if (eventName === 'delta') {
+      onDelta?.(parsed);
+    } else if (eventName === 'done') {
+      finalData = parsed;
+      onDone?.(parsed);
+    } else if (eventName === 'error') {
+      streamErr = parsed;
+      onError?.(parsed);
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || '';
+      for (const part of parts) {
+        if (part.trim()) dispatchFrame(part);
+      }
+    }
+    if (buffer.trim()) {
+      dispatchFrame(buffer);
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return { success: false, cancelled: true, error: null, data: null };
+    }
+    const msg = 'Conversation stream interrupted. Please try again.';
+    onError?.({ detail: msg, status: 503 });
+    return { success: false, cancelled: false, error: msg, data: null, status: 503 };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore reader release issues on cancel
+    }
+  }
+
+  if (streamErr) {
+    return {
+      success: false,
+      cancelled: false,
+      error: streamErr.detail || 'AI conversation service is temporarily unavailable.',
+      data: null,
+      status: streamErr.status || 503
+    };
+  }
+  if (finalData?.reply) {
+    return { success: true, cancelled: false, error: null, data: finalData, status: 200 };
+  }
+  const incompleteMsg = 'AI conversation stream ended before completing.';
+  onError?.({ detail: incompleteMsg, status: 503 });
+  return { success: false, cancelled: false, error: incompleteMsg, data: null, status: 503 };
 }
 
 /**
- * Phase 3: Retrieves stored concept metadata by ID.
- */
-export async function fetchConceptRecord(conceptId) {
-  const res = await apiRequest(`/api/v1/studio/concepts/${conceptId}`, {
-    requiresAuth: true
-  });
-  if (!res.error && res.data?.concept) {
-    return res.data.concept;
-  }
-  return null;
-}
-
-/**
- * Retrieves all user-created 3D characters from the backend.
+ * Retrieves all user-owned companions from the backend.
  */
 export async function fetchUserCharacters() {
   const res = await apiRequest('/api/v1/characters', {
     requiresAuth: true
   });
-  if (!res.error && res.data?.characters) {
-    return res.data.characters;
+  if (!res.error && Array.isArray(res.data?.characters)) {
+    return res.data.characters.map((char) =>
+      hydrateCompanionCharacter(char, cachedCompanionTemplates)
+    );
   }
 
   if (res.status === 401 || res.status === 403) {
     return [];
   }
 
-  // Persistent localStorage fallback only when backend is unreachable
-  try {
-    const stored = localStorage.getItem(LOCAL_STORAGE_CHARS_KEY);
-    return stored ? JSON.parse(stored) : [];
-  } catch {
-    return [];
-  }
+  throw new Error(res.error || 'Unable to load your companions from the server.');
 }
 
 /**
- * Saves a newly approved 3D digital human character.
+ * Persists a user-owned companion record via POST /api/v1/characters.
  */
 export async function persistCharacter(characterData) {
   const res = await apiRequest('/api/v1/characters', {
@@ -460,48 +363,996 @@ export async function persistCharacter(characterData) {
     requiresAuth: true
   });
   if (!res.error && res.data?.character) {
-    return res.data.character;
+    return hydrateCompanionCharacter(res.data.character, cachedCompanionTemplates);
   }
 
-  if (res.status && res.status !== 0) {
-    throw new Error(res.error || 'Failed to save character.');
+  const err = new Error(
+    res.status === 0
+      ? 'Unable to reach server while saving companion. Please check your connection.'
+      : res.error || 'Failed to save companion.'
+  );
+  err.status = res.status;
+  throw err;
+}
+
+/**
+ * Renames or updates an owned companion record via PATCH /api/v1/characters/{id}.
+ */
+export async function updateCompanionRecord(characterId, updates = {}) {
+  if (!characterId) {
+    throw new Error('Companion ID is required.');
   }
 
-  // Persistent localStorage fallback only when offline
+  const body = {};
+  if (updates.name !== undefined) {
+    const cleanName = String(updates.name || '').trim();
+    if (!cleanName) {
+      throw new Error('Companion name cannot be empty.');
+    }
+    if (cleanName.length > 60) {
+      throw new Error('Companion name must be 60 characters or fewer.');
+    }
+    body.name = cleanName;
+  }
+  if (updates.language !== undefined) body.language = updates.language;
+  if (updates.voice !== undefined) body.voice = updates.voice;
+  if (updates.personality !== undefined) body.personality = updates.personality;
+
+  const res = await apiRequest(`/api/v1/characters/${encodeURIComponent(characterId)}`, {
+    method: 'PATCH',
+    body,
+    requiresAuth: true
+  });
+
+  if (!res.error && res.data?.character) {
+    return hydrateCompanionCharacter(res.data.character, cachedCompanionTemplates);
+  }
+
+  const err = new Error(
+    res.status === 0
+      ? 'Unable to reach server while updating companion.'
+      : res.error || 'Failed to update companion.'
+  );
+  err.status = res.status;
+  throw err;
+}
+
+/**
+ * Deletes an owned companion record via DELETE /api/v1/characters/{id}.
+ */
+export async function removeCharacterRecord(characterId) {
+  const res = await apiRequest(`/api/v1/characters/${encodeURIComponent(characterId)}`, {
+    method: 'DELETE',
+    requiresAuth: true
+  });
+  return !res.error;
+}
+
+function isTwoCharacterMemoryScope(scopeId) {
+  return typeof scopeId === 'string' && scopeId.trim().toLowerCase().startsWith('__two_character__');
+}
+
+const AUDIO_EXT_BY_MIME = {
+  'audio/wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/flac': 'flac',
+  'audio/aac': 'aac'
+};
+
+export function mapVoiceTranscriptionError({ status = 0, code = null, message = null } = {}) {
+  const cleanCode = String(code || '').trim().toLowerCase();
+  if (status === 401 || status === 403) {
+    return 'Your session expired. Please log in again before recording.';
+  }
+  if (cleanCode === 'empty_audio' || cleanCode === 'audio_too_short') {
+    return 'Recorded audio was empty or too short. Hold the mic briefly and speak clearly.';
+  }
+  if (status === 413 || cleanCode === 'audio_too_large') {
+    return 'Recording exceeds the 15 MB audio upload limit. Try a shorter clip.';
+  }
+  if (status === 415 || cleanCode === 'unsupported_audio_type') {
+    return 'This browser audio format is not supported by the speech service. Try typing below.';
+  }
+  if (cleanCode === 'model_not_configured' || cleanCode === 'invalid_model_config' || cleanCode === 'model_path_missing') {
+    return 'Speech recognition model is not configured on the backend yet. You can continue chatting via text.';
+  }
+  if (cleanCode === 'dependency_unavailable' || cleanCode === 'model_load_failed') {
+    return 'Speech recognition runtime is currently unavailable on the server. You can continue typing below.';
+  }
+  if (status >= 500 && status <= 599) {
+    return message || 'Speech recognition service is temporarily unavailable. Please try again or type below.';
+  }
+  return message || `Speech transcription failed (HTTP ${status || 0}).`;
+}
+
+/**
+ * Uploads recorded audio to POST /api/voice/transcribe (Phase 2.1 Faster-Whisper endpoint).
+ * Attaches JWT authentication, handles AbortSignal cancellation, and sanitizes service errors.
+ */
+export async function transcribeVoiceAudio({
+  audioBlob,
+  mimeType = null,
+  language = null,
+  signal = undefined
+}) {
+  if (!audioBlob || audioBlob.size === 0) {
+    return {
+      success: false,
+      cancelled: false,
+      text: '',
+      language: null,
+      languageProbability: null,
+      segments: [],
+      processingTime: 0,
+      error: mapVoiceTranscriptionError({ status: 400, code: 'empty_audio' }),
+      code: 'empty_audio',
+      status: 400
+    };
+  }
+
+  const baseMime = String(mimeType || audioBlob.type || 'audio/webm').split(';', 1)[0].trim().toLowerCase();
+  const ext = AUDIO_EXT_BY_MIME[baseMime] || 'webm';
+
+  const formData = new FormData();
+  formData.append('audio', audioBlob, `voice_input.${ext}`);
+
+  const cleanLang = typeof language === 'string' ? language.trim() : '';
+  if (cleanLang && !cleanLang.includes('•')) {
+    formData.append('language', cleanLang);
+  }
+
+  const headers = {};
+  const token = getStoredToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response;
   try {
-    const existing = await fetchUserCharacters();
-    const updated = [characterData, ...existing.filter((c) => c.id !== characterData.id)];
-    localStorage.setItem(LOCAL_STORAGE_CHARS_KEY, JSON.stringify(updated));
-    return characterData;
-  } catch (e) {
-    console.error('Failed to save character to localStorage:', e);
-    return characterData;
+    response = await fetch(`${API_BASE_URL}/api/voice/transcribe`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: formData,
+      signal
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return {
+        success: false,
+        cancelled: true,
+        text: '',
+        language: null,
+        languageProbability: null,
+        segments: [],
+        processingTime: 0,
+        error: null,
+        code: 'cancelled',
+        status: 0
+      };
+    }
+    return {
+      success: false,
+      cancelled: false,
+      text: '',
+      language: null,
+      languageProbability: null,
+      segments: [],
+      processingTime: 0,
+      error: 'Unable to reach speech recognition service. Please verify backend connectivity or type below.',
+      code: 'network_error',
+      status: 0
+    };
+  }
+
+  const isJson = response.headers?.get?.('content-type')?.includes('application/json');
+  const data = isJson ? await response.json().catch(() => null) : null;
+
+  if (!response.ok || !data?.success) {
+    const detailObj = typeof data?.detail === 'object' && data?.detail !== null ? data.detail : null;
+    const rawCode = detailObj?.code || data?.code || `http_${response.status}`;
+    const rawMsg =
+      detailObj?.message ||
+      (typeof data?.detail === 'string' ? data.detail : null) ||
+      data?.message ||
+      null;
+    return {
+      success: false,
+      cancelled: false,
+      text: '',
+      language: null,
+      languageProbability: null,
+      segments: [],
+      processingTime: 0,
+      error: mapVoiceTranscriptionError({ status: response.status, code: rawCode, message: rawMsg }),
+      code: rawCode,
+      status: response.status
+    };
+  }
+
+  const cleanText = String(data.text || '').trim();
+  if (!cleanText) {
+    return {
+      success: false,
+      cancelled: false,
+      text: '',
+      language: data.language || null,
+      languageProbability: data.language_probability ?? null,
+      segments: Array.isArray(data.segments) ? data.segments : [],
+      processingTime: data.processing_time ?? 0,
+      error: 'No speech could be recognized in that clip. Try speaking closer to the mic or type below.',
+      code: 'empty_transcript',
+      status: response.status
+    };
+  }
+
+  return {
+    success: true,
+    cancelled: false,
+    text: cleanText,
+    language: data.language || null,
+    languageProbability: data.language_probability ?? null,
+    segments: Array.isArray(data.segments) ? data.segments : [],
+    codeSwitchSpans: Array.isArray(data.code_switch_spans) ? data.code_switch_spans : [],
+    vaniMeta: data.vani_meta || null,
+    processingTime: data.processing_time ?? 0,
+    error: null,
+    code: null,
+    status: response.status
+  };
+}
+
+export function base64ToAudioBlob(base64Audio, mimeType = 'audio/wav') {
+  const cleanB64 = String(base64Audio || '').trim();
+  if (!cleanB64) return null;
+  if (typeof atob === 'function') {
+    const binary = atob(cleanB64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType || 'audio/wav' });
+  }
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(cleanB64, 'base64');
+    return new Blob([buf], { type: mimeType || 'audio/wav' });
+  }
+  return null;
+}
+
+export function mapVoiceOrchestrationError({ status = 0, code = null, message = null } = {}) {
+  const cleanCode = String(code || '').trim().toLowerCase();
+  if (cleanCode === 'vani_policy_blocked' || status === 403) {
+    return message || 'Requested voice provider is not permitted in free-only mode or session access is denied.';
+  }
+  if (cleanCode === 'vani_session_not_found') {
+    return 'Voice session expired. Starting a fresh session...';
+  }
+  if (
+    cleanCode === 'model_not_configured' ||
+    cleanCode === 'model_load_failed' ||
+    cleanCode === 'dependency_unavailable' ||
+    cleanCode === 'no_ai_provider'
+  ) {
+    return message || 'Voice orchestration service is currently unavailable.';
+  }
+  if (status === 404 || status === 405 || status === 501) {
+    return 'Voice orchestration endpoint unavailable on backend.';
+  }
+  if (status === 401) {
+    return 'Your session expired. Please log in again.';
+  }
+  if (status === 422 || cleanCode === 'empty_transcript') {
+    return 'No speech could be recognized in that clip. Try speaking closer to the mic or type below.';
+  }
+  return mapVoiceTranscriptionError({ status, code, message });
+}
+
+function buildAuthHeaders(extraHeaders = {}) {
+  const headers = { ...extraHeaders };
+  const token = getStoredToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function parseApiJsonError(response) {
+  const isJson = response.headers?.get?.('content-type')?.includes('application/json');
+  const data = isJson ? await response.json().catch(() => null) : null;
+  const detailObj = typeof data?.detail === 'object' && data?.detail !== null ? data.detail : null;
+  const code = detailObj?.code || data?.code || `http_${response.status}`;
+  const message =
+    detailObj?.message ||
+    (typeof data?.detail === 'string' ? data.detail : null) ||
+    data?.message ||
+    null;
+  return { data, code, message };
+}
+
+/**
+ * Fetches Vani voice orchestration capabilities & free-only status via GET /api/voice/orchestration/status.
+ */
+export async function fetchVoiceOrchestrationStatus({ signal = undefined } = {}) {
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/voice/orchestration/status`, {
+      method: 'GET',
+      headers: buildAuthHeaders({ Accept: 'application/json' }),
+      credentials: 'include',
+      signal
+    });
+    const { data, code, message } = await parseApiJsonError(response);
+    if (!response.ok || !data?.success) {
+      return {
+        success: false,
+        available: false,
+        protocol: null,
+        freeOnlyMode: true,
+        sarvamBlocked: true,
+        capabilities: {},
+        error: mapVoiceOrchestrationError({ status: response.status, code, message }),
+        code,
+        status: response.status
+      };
+    }
+    return {
+      success: true,
+      available: true,
+      protocol: data.protocol || null,
+      freeOnlyMode: Boolean(data.free_only_mode),
+      sarvamBlocked: Boolean(data.sarvam_blocked),
+      capabilities: data.capabilities || {},
+      adapters: data.adapters || {},
+      error: null,
+      code: null,
+      status: response.status
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return { success: false, cancelled: true, available: false, error: null, code: 'cancelled', status: 0 };
+    }
+    return {
+      success: false,
+      available: false,
+      error: 'Unable to reach voice orchestration status.',
+      code: 'network_error',
+      status: 0
+    };
   }
 }
 
 /**
- * Deletes a character record and cleans up associated models.
+ * Creates a user-scoped Vani voice session via POST /api/voice/session, binding companion identity server-side.
  */
-export async function removeCharacterRecord(characterId) {
-  const res = await apiRequest(`/api/v1/characters/${characterId}`, {
+export async function createVoiceSession({
+  characterId = null,
+  conversationMode = null,
+  conversationId = null,
+  language = null,
+  codeSwitchDetection = true,
+  requestedBackends = [],
+  signal = undefined
+} = {}) {
+  const payload = {
+    code_switch_detection: Boolean(codeSwitchDetection),
+    requested_backends: Array.isArray(requestedBackends) ? requestedBackends : []
+  };
+  if (characterId) payload.character_id = characterId;
+  if (conversationMode) payload.conversation_mode = conversationMode;
+  if (conversationId) payload.conversation_id = conversationId;
+  const cleanLang = typeof language === 'string' ? language.trim() : '';
+  if (cleanLang && !cleanLang.includes('•')) {
+    payload.language = cleanLang;
+  }
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}/api/voice/session`, {
+      method: 'POST',
+      headers: buildAuthHeaders({
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      }),
+      credentials: 'include',
+      body: JSON.stringify(payload),
+      signal
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return { success: false, cancelled: true, sessionId: null, error: null, code: 'cancelled', status: 0 };
+    }
+    return {
+      success: false,
+      cancelled: false,
+      sessionId: null,
+      error: 'Unable to reach voice orchestration service.',
+      code: 'network_error',
+      status: 0
+    };
+  }
+
+  const { data, code, message } = await parseApiJsonError(response);
+  if (!response.ok || !data?.success || !data?.session_id) {
+    return {
+      success: false,
+      cancelled: false,
+      sessionId: null,
+      error: mapVoiceOrchestrationError({ status: response.status, code, message }),
+      code,
+      status: response.status
+    };
+  }
+
+  return {
+    success: true,
+    cancelled: false,
+    protocol: data.protocol || null,
+    sessionId: data.session_id,
+    state: data.state || 'IDLE',
+    primaryLanguageBcp47: data.primary_language_bcp47 || null,
+    languageHints: Array.isArray(data.language_hints) ? data.language_hints : [],
+    capabilities: data.capabilities || {},
+    companionContext: data.companion_context || {},
+    freeOnlyEnforced: Boolean(data.free_only_enforced),
+    error: null,
+    code: null,
+    status: response.status
+  };
+}
+
+/**
+ * Emits a barge-in / cancellation interrupt signal on an owned Vani voice session via POST /api/voice/session/{id}/interrupt.
+ */
+export async function interruptVoiceSession({
+  sessionId,
+  keepalive = false,
+  signal = undefined
+} = {}) {
+  if (!sessionId) {
+    return { success: false, error: 'Missing voice session ID.', code: 'missing_session_id', status: 400 };
+  }
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/api/voice/session/${encodeURIComponent(sessionId)}/interrupt`,
+      {
+        method: 'POST',
+        headers: buildAuthHeaders({ Accept: 'application/json' }),
+        credentials: 'include',
+        keepalive: Boolean(keepalive),
+        signal
+      }
+    );
+    const { data, code, message } = await parseApiJsonError(response);
+    if (!response.ok || !data?.success) {
+      return {
+        success: false,
+        sessionId,
+        error: mapVoiceOrchestrationError({ status: response.status, code, message }),
+        code,
+        status: response.status
+      };
+    }
+    return {
+      success: true,
+      sessionId: data.session_id || sessionId,
+      state: data.state || 'LISTENING',
+      interruptedTurns: data.interrupted_turns ?? 0,
+      turnSignals: Array.isArray(data.turn_signals) ? data.turn_signals : [],
+      error: null,
+      code: null,
+      status: response.status
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return { success: false, cancelled: true, sessionId, error: null, code: 'cancelled', status: 0 };
+    }
+    return {
+      success: false,
+      sessionId,
+      error: 'Unable to interrupt voice session.',
+      code: 'network_error',
+      status: 0
+    };
+  }
+}
+
+/**
+ * Submits an audio clip through POST /api/voice/turn (Faster-Whisper STT -> ASTERIA ConversationService -> optional IndicF5 TTS WAV).
+ */
+export async function submitVoiceTurn({
+  audioBlob,
+  mimeType = null,
+  sessionId = null,
+  conversationId = null,
+  characterId = null,
+  conversationMode = null,
+  language = null,
+  synthesizeAudio = true,
+  signal = undefined
+}) {
+  if (!audioBlob || audioBlob.size === 0) {
+    return {
+      success: false,
+      cancelled: false,
+      sessionId,
+      error: mapVoiceTranscriptionError({ status: 400, code: 'empty_audio' }),
+      code: 'empty_audio',
+      status: 400
+    };
+  }
+
+  const baseMime = String(mimeType || audioBlob.type || 'audio/webm').split(';', 1)[0].trim().toLowerCase();
+  const ext = AUDIO_EXT_BY_MIME[baseMime] || 'webm';
+
+  const formData = new FormData();
+  formData.append('audio', audioBlob, `voice_input.${ext}`);
+  if (sessionId) formData.append('session_id', sessionId);
+  if (conversationId) formData.append('conversation_id', conversationId);
+  if (characterId) formData.append('character_id', characterId);
+  if (conversationMode) formData.append('conversation_mode', conversationMode);
+  const cleanLang = typeof language === 'string' ? language.trim() : '';
+  if (cleanLang && !cleanLang.includes('•')) {
+    formData.append('language', cleanLang);
+  }
+  formData.append('synthesize_audio', synthesizeAudio ? 'true' : 'false');
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}/api/voice/turn`, {
+      method: 'POST',
+      headers: buildAuthHeaders(),
+      credentials: 'include',
+      body: formData,
+      signal
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return {
+        success: false,
+        cancelled: true,
+        sessionId,
+        error: null,
+        code: 'cancelled',
+        status: 0
+      };
+    }
+    return {
+      success: false,
+      cancelled: false,
+      sessionId,
+      error: 'Unable to reach voice orchestration service.',
+      code: 'network_error',
+      status: 0
+    };
+  }
+
+  const { data, code, message } = await parseApiJsonError(response);
+  if (!response.ok || !data?.success) {
+    return {
+      success: false,
+      cancelled: false,
+      sessionId,
+      error: mapVoiceOrchestrationError({ status: response.status, code, message }),
+      code,
+      status: response.status
+    };
+  }
+
+  const rawTranscript = data.transcript || {};
+  const rawReply = data.reply || {};
+  const rawTts = data.tts || {};
+  const audioBlobOut = rawTts.audio_base64
+    ? base64ToAudioBlob(rawTts.audio_base64, rawTts.mime_type || 'audio/wav')
+    : null;
+
+  return {
+    success: true,
+    cancelled: false,
+    protocol: data.protocol || null,
+    sessionId: data.session_id || sessionId || null,
+    turnId: data.turn_id || null,
+    freeOnlyEnforced: Boolean(data.free_only_enforced),
+    turnSignals: Array.isArray(data.turn_signals) ? data.turn_signals : [],
+    transcript: {
+      text: String(rawTranscript.text || '').trim(),
+      languageBcp47: rawTranscript.language_bcp47 || null,
+      detectedScript: rawTranscript.detected_script || null,
+      confidence: rawTranscript.confidence ?? null,
+      codeSwitchSpans: Array.isArray(rawTranscript.code_switch_spans) ? rawTranscript.code_switch_spans : [],
+      vaniMeta: rawTranscript.vani_meta || {},
+      language: rawTranscript.language || null,
+      processingTime: rawTranscript.processing_time ?? 0
+    },
+    reply: {
+      text: String(rawReply.text || '').trim(),
+      language: rawReply.language || null,
+      expression: rawReply.expression || null,
+      animationState: rawReply.animation_state || null,
+      provider: rawReply.provider || null,
+      conversationId: rawReply.conversation_id || conversationId || null,
+      messageId: rawReply.message_id || null
+    },
+    companionContext: data.companion_context || {},
+    tts: {
+      requested: Boolean(rawTts.requested),
+      available: Boolean(rawTts.available && audioBlobOut),
+      notice: rawTts.notice || null,
+      audioBlob: audioBlobOut,
+      mimeType: rawTts.mime_type || (audioBlobOut ? 'audio/wav' : null),
+      sampleRate: rawTts.sample_rate ?? null,
+      voiceId: rawTts.voice_id || null,
+      durationMs: rawTts.duration_ms ?? null,
+      languageNote: rawTts.language_note || null,
+      processingTime: rawTts.processing_time ?? 0
+    },
+    error: null,
+    code: null,
+    status: response.status
+  };
+}
+
+export function mapVoiceSynthesisError({ status = 0, code = null, message = null } = {}) {
+  const cleanCode = String(code || '').trim().toLowerCase();
+  if (status === 401 || status === 403) {
+    return 'Your session expired or companion voice access is unauthorized.';
+  }
+  if (cleanCode === 'empty_tts_text' || cleanCode === 'tts_text_too_long') {
+    return message || 'Reply text could not be synthesized as speech.';
+  }
+  if (
+    cleanCode === 'tts_not_configured' ||
+    cleanCode === 'invalid_tts_config' ||
+    cleanCode === 'missing_reference_prompt' ||
+    cleanCode === 'reference_prompt_missing' ||
+    cleanCode === 'tts_model_path_missing'
+  ) {
+    return 'IndicF5 voice synthesis is not configured on the backend yet. Your AI text response remains available.';
+  }
+  if (cleanCode === 'dependency_unavailable' || cleanCode === 'tts_model_load_failed') {
+    return 'IndicF5 speech synthesis runtime is unavailable on this server. Your AI text response remains available.';
+  }
+  if (status >= 500 && status <= 599) {
+    return message || 'Speech synthesis is temporarily unavailable. Your AI text response remains available.';
+  }
+  return message || `Speech generation failed (HTTP ${status || 0}).`;
+}
+
+/**
+ * Generates playable WAV speech from finalized AI reply text via POST /api/voice/synthesize (AI4Bharat/IndicF5).
+ */
+export async function synthesizeVoiceSpeech({
+  text,
+  characterId = null,
+  conversationMode = null,
+  language = null,
+  signal = undefined
+}) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) {
+    return {
+      success: false,
+      cancelled: false,
+      audioBlob: null,
+      mimeType: null,
+      sampleRate: null,
+      voiceId: null,
+      provider: null,
+      languageSupport: null,
+      error: mapVoiceSynthesisError({ status: 400, code: 'empty_tts_text' }),
+      code: 'empty_tts_text',
+      status: 400
+    };
+  }
+
+  const payload = { text: cleanText };
+  if (characterId) payload.character_id = characterId;
+  if (conversationMode) payload.conversation_mode = conversationMode;
+  if (language) payload.language = language;
+
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'audio/wav, application/json'
+  };
+  const token = getStoredToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}/api/voice/synthesize`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify(payload),
+      signal
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) {
+      return {
+        success: false,
+        cancelled: true,
+        audioBlob: null,
+        mimeType: null,
+        sampleRate: null,
+        voiceId: null,
+        provider: null,
+        languageSupport: null,
+        error: null,
+        code: 'cancelled',
+        status: 0
+      };
+    }
+    return {
+      success: false,
+      cancelled: false,
+      audioBlob: null,
+      mimeType: null,
+      sampleRate: null,
+      voiceId: null,
+      provider: null,
+      languageSupport: null,
+      error: 'Unable to reach speech synthesis service. Your AI text response remains available.',
+      code: 'network_error',
+      status: 0
+    };
+  }
+
+  const contentType = response.headers?.get?.('content-type') || '';
+  if (!response.ok || contentType.includes('application/json')) {
+    const data = contentType.includes('application/json') ? await response.json().catch(() => null) : null;
+    const detailObj = typeof data?.detail === 'object' && data?.detail !== null ? data.detail : null;
+    const rawCode = detailObj?.code || data?.code || `http_${response.status}`;
+    const rawMsg =
+      detailObj?.message ||
+      (typeof data?.detail === 'string' ? data.detail : null) ||
+      data?.message ||
+      null;
+    return {
+      success: false,
+      cancelled: false,
+      audioBlob: null,
+      mimeType: null,
+      sampleRate: null,
+      voiceId: null,
+      provider: null,
+      languageSupport: null,
+      error: mapVoiceSynthesisError({ status: response.status, code: rawCode, message: rawMsg }),
+      code: rawCode,
+      status: response.status
+    };
+  }
+
+  const audioBlob = await response.blob();
+  if (!audioBlob || audioBlob.size === 0) {
+    return {
+      success: false,
+      cancelled: false,
+      audioBlob: null,
+      mimeType: null,
+      sampleRate: null,
+      voiceId: null,
+      provider: null,
+      languageSupport: null,
+      error: 'Speech generation returned empty audio. Your AI text response remains available.',
+      code: 'empty_audio_output',
+      status: 502
+    };
+  }
+
+  const rawRate = response.headers?.get?.('x-sample-rate');
+  return {
+    success: true,
+    cancelled: false,
+    audioBlob,
+    mimeType: contentType.split(';')[0].trim() || 'audio/wav',
+    sampleRate: rawRate ? Number(rawRate) : 24000,
+    voiceId: response.headers?.get?.('x-voice-id') || null,
+    provider: response.headers?.get?.('x-tts-provider') || 'indicf5',
+    languageSupport: response.headers?.get?.('x-language-support') || null,
+    error: null,
+    code: null,
+    status: response.status
+  };
+}
+
+/**
+ * Retrieves persisted messages, unexpired fact strings, and structured fact_items for an owned companion
+ * or the authenticated user's configured Two-Character AI companion.
+ */
+export async function fetchCompanionMemory(characterId) {
+  if (!characterId) {
+    return {
+      success: false,
+      messages: [],
+      facts: [],
+      factItems: [],
+      error: 'Missing character ID.',
+      status: 400
+    };
+  }
+  const endpoint = isTwoCharacterMemoryScope(characterId)
+    ? '/api/v1/identity/memory'
+    : `/api/v1/companions/${encodeURIComponent(characterId)}/memory`;
+  const res = await apiRequest(endpoint, {
+    requiresAuth: true
+  });
+  if (!res.error && res.data?.success) {
+    const factItems = Array.isArray(res.data.fact_items) ? res.data.fact_items : [];
+    const facts = Array.isArray(res.data.facts)
+      ? res.data.facts
+      : factItems.map((it) => it.fact_text).filter(Boolean);
+    return {
+      success: true,
+      messages: Array.isArray(res.data.messages) ? res.data.messages : [],
+      facts,
+      factItems,
+      error: null,
+      status: res.status || 200
+    };
+  }
+  return {
+    success: false,
+    messages: [],
+    facts: [],
+    factItems: [],
+    error: res.error || 'Could not load companion memory.',
+    status: res.status || 0
+  };
+}
+
+/**
+ * Updates one specific owned companion memory fact.
+ */
+export async function updateCompanionMemoryFact(characterId, factId, factText) {
+  if (!characterId || !factId) {
+    return { success: false, error: 'Missing companion or fact ID.', status: 400 };
+  }
+  const endpoint = isTwoCharacterMemoryScope(characterId)
+    ? `/api/v1/identity/memory/facts/${encodeURIComponent(String(factId))}`
+    : `/api/v1/companions/${encodeURIComponent(characterId)}/memory/facts/${encodeURIComponent(String(factId))}`;
+  const res = await apiRequest(
+    endpoint,
+    {
+      method: 'PATCH',
+      body: { fact_text: factText },
+      requiresAuth: true
+    }
+  );
+  if (!res.error && res.data?.success) {
+    const factItems = Array.isArray(res.data.fact_items) ? res.data.fact_items : [];
+    const facts = Array.isArray(res.data.facts) ? res.data.facts : [];
+    return {
+      success: true,
+      fact: res.data.fact || null,
+      facts,
+      factItems,
+      error: null,
+      status: res.status || 200
+    };
+  }
+  return {
+    success: false,
+    fact: null,
+    facts: null,
+    factItems: null,
+    error: res.error || 'Could not update memory note.',
+    status: res.status || 0
+  };
+}
+
+/**
+ * Deletes one specific owned companion memory fact.
+ */
+export async function deleteCompanionMemoryFact(characterId, factId) {
+  if (!characterId || !factId) {
+    return { success: false, error: 'Missing companion or fact ID.', status: 400 };
+  }
+  const endpoint = isTwoCharacterMemoryScope(characterId)
+    ? `/api/v1/identity/memory/facts/${encodeURIComponent(String(factId))}`
+    : `/api/v1/companions/${encodeURIComponent(characterId)}/memory/facts/${encodeURIComponent(String(factId))}`;
+  const res = await apiRequest(
+    endpoint,
+    {
+      method: 'DELETE',
+      requiresAuth: true
+    }
+  );
+  return {
+    success: !res.error && Boolean(res.data?.success),
+    factId,
+    error: res.error || null,
+    status: res.status || 0
+  };
+}
+
+/**
+ * Clears persisted messages and remembered facts for an owned companion or Two-Character AI companion.
+ */
+export async function clearCompanionMemory(characterId) {
+  if (!characterId) {
+    return { success: false, error: 'Missing character ID.', status: 400 };
+  }
+  const endpoint = isTwoCharacterMemoryScope(characterId)
+    ? '/api/v1/identity/memory'
+    : `/api/v1/companions/${encodeURIComponent(characterId)}/memory`;
+  const res = await apiRequest(endpoint, {
     method: 'DELETE',
     requiresAuth: true
   });
-  if (!res.error) {
-    return true;
+  return {
+    success: !res.error && Boolean(res.data?.success),
+    error: res.error || null,
+    status: res.status || 0
+  };
+}
+
+/**
+ * Retrieves the authenticated user's persisted Male/Female visual avatar preference
+ * and resolved opposite-gender AI companion role.
+ */
+export async function fetchIdentityPreference() {
+  const res = await apiRequest('/api/v1/identity/preference', {
+    requiresAuth: true
+  });
+  if (!res.error && res.data?.success) {
+    const avatarGender = normalizeUserAvatar(res.data.user_avatar_gender);
+    return {
+      success: true,
+      ...resolveTwoCharacterIdentity(avatarGender),
+      error: null,
+      status: res.status || 200
+    };
+  }
+  return {
+    success: false,
+    ...resolveTwoCharacterIdentity(null),
+    error: res.error || 'Could not load visual avatar identity preference.',
+    status: res.status || 0
+  };
+}
+
+/**
+ * Saves an explicit Male or Female visual avatar choice for the authenticated user.
+ */
+export async function saveIdentityPreference(userAvatar) {
+  const cleanGender = normalizeUserAvatar(userAvatar);
+  if (!cleanGender) {
+    return {
+      success: false,
+      ...resolveTwoCharacterIdentity(null),
+      error: "Please select either 'male' or 'female' for your visual avatar.",
+      status: 400
+    };
   }
 
-  if (res.status && res.status !== 0) {
-    return false;
+  const res = await apiRequest('/api/v1/identity/preference', {
+    method: 'PUT',
+    body: { user_avatar: cleanGender },
+    requiresAuth: true
+  });
+  if (!res.error && res.data?.success) {
+    const savedGender = normalizeUserAvatar(res.data.user_avatar_gender) || cleanGender;
+    return {
+      success: true,
+      ...resolveTwoCharacterIdentity(savedGender),
+      error: null,
+      status: res.status || 200
+    };
   }
 
-  // Local fallback only when offline
-  try {
-    const existing = await fetchUserCharacters();
-    const remaining = existing.filter((c) => c.id !== characterId);
-    localStorage.setItem(LOCAL_STORAGE_CHARS_KEY, JSON.stringify(remaining));
-    return true;
-  } catch {
-    return false;
-  }
+  return {
+    success: false,
+    ...resolveTwoCharacterIdentity(null),
+    error: res.error || 'Could not save visual avatar preference.',
+    status: res.status || 0
+  };
 }

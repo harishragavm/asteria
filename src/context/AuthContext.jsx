@@ -18,11 +18,15 @@ export function AuthProvider({ children }) {
         const currentUser = await authService.getCurrentUser();
         if (mounted) {
           setUser(currentUser);
+          setAuthError(null);
         }
       } catch (err) {
         console.error('Failed to restore session:', err);
         if (mounted) {
           setUser(null);
+          if (err?.errorKind === 'unreachable' || err?.errorKind === 'timeout' || err?.errorKind === 'network_error') {
+            setAuthError(err.message);
+          }
         }
       } finally {
         if (mounted) {

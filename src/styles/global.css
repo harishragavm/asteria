@@ -92,15 +92,13 @@ a {
   border-width: 0;
 }
 
-/* Page Enter Transition */
+/* Page Enter Transition (opacity-only so position: fixed modals always bind to the viewport) */
 @keyframes page-fade-enter {
   from {
     opacity: 0;
-    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 

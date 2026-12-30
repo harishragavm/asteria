@@ -4,7 +4,30 @@
  * Adheres to strict frontend security practices.
  */
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
+const API_BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) || '';
+const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
+const STARTUP_RETRY_DELAYS_MS = [450, 900];
+
+export function classifyApiFailure(status, code = null) {
+  if (status === 401 || status === 403) return 'auth_error';
+  if (status === 503 || code === 'BACKEND_UNREACHABLE' || code === 'ECONNREFUSED') return 'unreachable';
+  if (status === 504 || code === 'BACKEND_TIMEOUT' || code === 'REQUEST_TIMEOUT') return 'timeout';
+  if (status === 0) return 'network_error';
+  if (status >= 500) return 'server_error';
+  if (status >= 400) return 'client_error';
+  return 'unknown_error';
+}
+
+function shouldRetryStartupRequest(method, status, code) {
+  const upper = String(method || 'GET').toUpperCase();
+  if (upper !== 'GET' && upper !== 'HEAD') {
+    return false;
+  }
+  return (
+    status === 503 &&
+    (code === 'BACKEND_UNREACHABLE' || code === 'ECONNREFUSED' || code === 'PROXY_ERROR' || !code)
+  );
+}
 
 /**
  * Retrieves the current authentication token from storage.
@@ -55,7 +78,10 @@ export const isBackendConfigured = () => {
 /**
  * Universal fetch wrapper for API calls with automatic headers and error handling.
  */
-export async function apiRequest(endpoint, { method = 'GET', body, headers = {}, requiresAuth = false } = {}) {
+export async function apiRequest(
+  endpoint,
+  { method = 'GET', body, headers = {}, requiresAuth = false, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, maxStartupRetries = 2 } = {}
+) {
   const finalHeaders = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -70,30 +96,68 @@ export async function apiRequest(endpoint, { method = 'GET', body, headers = {},
   }
 
   const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
+  const retryCap = Math.max(0, Math.min(2, Number(maxStartupRetries) || 0));
 
-  try {
-    const response = await fetch(url, {
-      method,
-      headers: finalHeaders,
-      credentials: 'include',
-      body: body ? JSON.stringify(body) : undefined
-    });
+  for (let attempt = 0; attempt <= retryCap; attempt += 1) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller && timeoutMs > 0
+        ? setTimeout(() => controller.abort(), timeoutMs)
+        : null;
 
-    const isJson = response.headers.get('content-type')?.includes('application/json');
-    const data = isJson ? await response.json() : await response.text();
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: finalHeaders,
+        credentials: 'include',
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller?.signal
+      });
 
-    if (!response.ok) {
-      const errorMsg = (isJson && data?.detail) || data?.message || `Request failed with status ${response.status}`;
-      return { data: null, error: errorMsg, status: response.status };
+      const isJson = response.headers.get('content-type')?.includes('application/json');
+      const data = isJson ? await response.json().catch(() => null) : await response.text().catch(() => '');
+
+      if (!response.ok) {
+        const respCode = (isJson && data?.code) || null;
+        if (attempt < retryCap && shouldRetryStartupRequest(method, response.status, respCode)) {
+          await new Promise((r) => setTimeout(r, STARTUP_RETRY_DELAYS_MS[attempt] || 600));
+          continue;
+        }
+        const errorMsg = (isJson && data?.detail) || data?.message || `Request failed with status ${response.status}`;
+        return {
+          data: null,
+          error: errorMsg,
+          status: response.status,
+          code: respCode,
+          errorKind: classifyApiFailure(response.status, respCode)
+        };
+      }
+
+      return { data, error: null, status: response.status, code: null, errorKind: null };
+    } catch (error) {
+      const isTimeout = error?.name === 'AbortError';
+      const code = isTimeout ? 'REQUEST_TIMEOUT' : 'NETWORK_ERROR';
+      const status = isTimeout ? 504 : 0;
+
+      if (!isTimeout && attempt < retryCap && String(method || 'GET').toUpperCase() === 'GET') {
+        await new Promise((r) => setTimeout(r, STARTUP_RETRY_DELAYS_MS[attempt] || 600));
+        continue;
+      }
+
+      return {
+        data: null,
+        error: isTimeout
+          ? 'Request timed out waiting for the ASTERIA backend.'
+          : error?.message || 'Network connection failed. Unable to reach server.',
+        status,
+        code,
+        errorKind: classifyApiFailure(status, code)
+      };
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
     }
-
-    return { data, error: null, status: response.status };
-  } catch (error) {
-    return {
-      data: null,
-      error: error.message || 'Network connection failed. Unable to reach server.',
-      status: 0
-    };
   }
 }
 

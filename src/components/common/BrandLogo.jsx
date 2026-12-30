@@ -38,7 +38,7 @@ export default function BrandLogo({
         <span className="brand-logo__wordmark font-serif">ASTERIA</span>
       </div>
       {showTagline && (
-        <span className="brand-logo__tagline font-sans">3D Character Studio</span>
+        <span className="brand-logo__tagline font-sans">Personal Anime AI Friend</span>
       )}
     </div>
   );

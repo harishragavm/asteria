@@ -227,6 +227,8 @@ export async function logout() {
 
 /**
  * 5. Get current authenticated user profile.
+ * Preserves existing JWT tokens during transient backend startup/network errors;
+ * only clears session credentials when the server explicitly returns 401/403.
  */
 export async function getCurrentUser() {
   const token = getStoredToken();
@@ -237,9 +239,16 @@ export async function getCurrentUser() {
   if (isBackendConfigured()) {
     const res = await apiRequest('/api/v1/auth/me', { requiresAuth: true });
     if (res.error) {
-      setStoredToken(null);
-      clearPreviewUser();
-      return null;
+      if (res.status === 401 || res.status === 403) {
+        setStoredToken(null);
+        clearPreviewUser();
+        return null;
+      }
+      const connErr = new Error(res.error);
+      connErr.status = res.status;
+      connErr.code = res.code || null;
+      connErr.errorKind = res.errorKind || 'unreachable';
+      throw connErr;
     }
     return res.data;
   }

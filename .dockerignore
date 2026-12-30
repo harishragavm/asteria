@@ -23,3 +23,9 @@ venv/
 *.sqlite
 *.sqlite3
 *.log
+
+# Local runtime artifacts, archives, and IDE/CLI metadata (keep public/companions/ & public/mascot/)
+public/models/
+*.zip
+.neon
+.vscode/

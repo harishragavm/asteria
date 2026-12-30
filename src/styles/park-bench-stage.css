@@ -1,0 +1,163 @@
+/* ==========================================================================
+   ASTERIA Phase 5.0.3 — Park & Stone Bench 2D Environment
+   GPU-free layered editorial park scene + carved stone bench framing.
+   ========================================================================== */
+
+.park-stage {
+  position: relative;
+  width: 100%;
+  border-radius: 14px;
+  border: 1px solid var(--color-border, #e2e1db);
+  overflow: hidden;
+  background: #e9f1ea;
+  box-sizing: border-box;
+}
+
+.park-stage__backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.park-stage__clouds {
+  animation: park-clouds-drift 28s ease-in-out infinite;
+}
+
+.park-stage__leaves {
+  animation: park-leaves-float 6.5s ease-in-out infinite;
+}
+
+@keyframes park-clouds-drift {
+  0%,
+  100% {
+    transform: translateX(0px);
+  }
+  50% {
+    transform: translateX(18px);
+  }
+}
+
+@keyframes park-leaves-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translateY(6px);
+    opacity: 0.85;
+  }
+}
+
+.park-stage__seats {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.9rem 0.45rem;
+  box-sizing: border-box;
+}
+
+.park-stage--solo .park-stage__seat--companion {
+  width: min(72%, 290px);
+  height: 92%;
+}
+
+.park-stage--duo .park-stage__seat--user {
+  width: min(44%, 210px);
+  height: 88%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  position: relative;
+  pointer-events: none;
+}
+
+.park-stage--duo .park-stage__seat--companion {
+  width: min(50%, 240px);
+  height: 92%;
+}
+
+.park-stage__user-avatar-motion {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  transform-origin: 50% 90%;
+  animation: park-user-idle 4.8s ease-in-out infinite;
+}
+
+@keyframes park-user-idle {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(1.011);
+  }
+}
+
+.park-stage__user-avatar-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  object-position: bottom center;
+  filter: drop-shadow(0 8px 12px rgba(42, 54, 38, 0.16));
+  user-select: none;
+}
+
+.park-stage__seat-tag {
+  position: absolute;
+  bottom: 0.3rem;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 0.66rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  border: 1px solid #d5dcd0;
+  background: rgba(247, 246, 242, 0.92);
+  color: #384632;
+  z-index: 3;
+}
+
+.park-stage--compact .park-stage__seats {
+  padding: 0.45rem 0.65rem 0.3rem;
+  gap: 0.45rem;
+}
+
+@media (max-width: 560px) {
+  .park-stage__seats {
+    padding: 0.4rem 0.45rem 0.25rem;
+    gap: 0.35rem;
+  }
+
+  .park-stage--duo .park-stage__seat--user {
+    width: 45%;
+  }
+
+  .park-stage--duo .park-stage__seat--companion {
+    width: 52%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .park-stage__clouds,
+  .park-stage__leaves,
+  .park-stage__user-avatar-motion {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}

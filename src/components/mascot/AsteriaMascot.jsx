@@ -40,8 +40,8 @@ export default function AsteriaMascot({
     login: "Hi, I'm ASTERIA! ✦",
     register: 'Welcome! Great to meet you! ✦',
     'forgot-password': 'Don’t worry, I’ll help you back in!',
-    dashboard: 'Ready to create your next 3D character?',
-    characters: 'Let’s create your first 3D character! ✦',
+    dashboard: 'Ready to chat with your AI friend?',
+    characters: 'Let’s choose your personal AI friend! ✦',
     settings: 'Here to help whenever you need!'
   };
 
@@ -49,8 +49,8 @@ export default function AsteriaMascot({
     setInternalMood('celebrating');
     const funQuotes = [
       "Bark! ✦ Ready to converse!",
-      "I'm ASTERIA, your character companion!",
-      "Let's create lifelike 3D characters!",
+      "I'm ASTERIA, your personal AI companion!",
+      "Let's chat with your anime AI friends!",
       "Tamil or English? I love both! ✦"
     ];
     const randomQuote = funQuotes[Math.floor(Math.random() * funQuotes.length)];

@@ -1,7 +1,6 @@
-import React, { useState } from 'react';
+import React from 'react';
 import BrandLogo from '../common/BrandLogo';
 import AsteriaMascot from '../mascot/AsteriaMascot';
-import { Sun } from 'lucide-react';
 
 export default function AuthLayout({
   children,
@@ -13,8 +12,6 @@ export default function AuthLayout({
   showMascot = true,
   onMascotInteract = null
 }) {
-  const [themeHint, setThemeHint] = useState(false);
-
   return (
     <div className="auth-layout">
       {/* Decorative Organic Background Curves (Matching Reference) */}
@@ -31,17 +28,6 @@ export default function AuthLayout({
       {/* Top Header */}
       <header className="auth-header">
         <BrandLogo size="md" showEmblem={true} asLink={true} />
-
-        {/* Top Right Subtle Theme Icon matching reference */}
-        <button
-          type="button"
-          className="auth-theme-toggle"
-          aria-label="Theme mode"
-          onClick={() => setThemeHint((prev) => !prev)}
-          title="Warm Minimal Theme"
-        >
-          <Sun size={19} strokeWidth={1.5} />
-        </button>
       </header>
 
       {/* Main Split Layout */}
@@ -90,7 +76,7 @@ export default function AuthLayout({
       {/* Minimal Footer */}
       <footer className="auth-footer">
         <span className="auth-footer__copyright">
-          &copy; {new Date().getFullYear()} ASTERIA. 3D Character Conversational Platform.
+          &copy; {new Date().getFullYear()} ASTERIA. Personal Anime AI Friend Platform.
         </span>
       </footer>
     </div>

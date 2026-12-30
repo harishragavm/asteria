@@ -1,0 +1,490 @@
+/* ==========================================================================
+   ASTERIA — CharacterViewer2D Scoped Styles
+   Warm-editorial 2D companion stage with GPU-free CSS animations.
+   ========================================================================== */
+
+.cv2d-stage {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  border: 1px solid var(--color-border, #e2e1db);
+  background-color: #f7f6f2;
+  background-image:
+    linear-gradient(45deg, rgba(226, 224, 215, 0.42) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(226, 224, 215, 0.42) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(226, 224, 215, 0.42) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(226, 224, 215, 0.42) 75%);
+  background-size: 18px 18px;
+  background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+  overflow: hidden;
+  padding: 0.85rem;
+  box-sizing: border-box;
+}
+
+.cv2d-stage--compact {
+  padding: 0.55rem;
+}
+
+.cv2d-stage--embedded {
+  border: none;
+  background-color: transparent;
+  background-image: none;
+  padding: 0.2rem 0.2rem 0;
+  align-items: flex-end;
+  overflow: visible;
+}
+
+.cv2d-stage--embedded .cv2d-image {
+  object-position: bottom center;
+}
+
+.cv2d-stage--interactive {
+  cursor: pointer;
+}
+
+.cv2d-aura {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 260ms ease, background 260ms ease;
+  z-index: 0;
+}
+
+.cv2d-aura--happy {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 45%, rgba(251, 211, 109, 0.24) 0%, rgba(168, 198, 146, 0.12) 55%, transparent 78%);
+}
+
+.cv2d-aura--sad {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 50%, rgba(145, 168, 196, 0.22) 0%, rgba(120, 134, 152, 0.09) 55%, transparent 80%);
+}
+
+.cv2d-aura--surprised {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 40%, rgba(255, 193, 94, 0.25) 0%, rgba(255, 224, 155, 0.08) 58%, transparent 80%);
+}
+
+.cv2d-aura--thinking {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 45%, rgba(135, 159, 121, 0.2) 0%, transparent 72%);
+}
+
+.cv2d-aura--speaking {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 55%, rgba(130, 162, 114, 0.22) 0%, transparent 74%);
+}
+
+.cv2d-aura--listening {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 45%, rgba(86, 146, 116, calc(0.14 + var(--cv2d-amp, 0) * 0.2)) 0%, transparent 76%);
+}
+
+.cv2d-avatar-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background-color: #f7f6f2;
+}
+
+.cv2d-badge-row {
+  position: absolute;
+  top: 0.6rem;
+  left: 0.6rem;
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.cv2d-badge {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: #2b3826;
+  background: rgba(247, 246, 242, 0.92);
+  border: 1px solid #d5dcd0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  text-transform: capitalize;
+}
+
+.cv2d-badge--speaking {
+  color: #384632;
+  background: #e2ecd8;
+  border-color: #c2d4b4;
+}
+
+.cv2d-badge--happy {
+  color: #5c4310;
+  background: #fbf0cf;
+  border-color: #ebd084;
+}
+
+.cv2d-badge--sad {
+  color: #35475e;
+  background: #e7eef6;
+  border-color: #c5d5e8;
+}
+
+.cv2d-badge--surprised {
+  color: #6b3c0e;
+  background: #fdead5;
+  border-color: #f2c493;
+}
+
+.cv2d-badge--thinking {
+  color: #384632;
+  background: #e9efe3;
+  border-color: #c8d5bd;
+}
+
+.cv2d-badge--listening {
+  color: #214e3a;
+  background: #e3f2eb;
+  border-color: #a9d4bf;
+}
+
+.cv2d-reaction-accents {
+  position: absolute;
+  top: 0.7rem;
+  right: 0.75rem;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cv2d-sparkle {
+  color: #b7851c;
+  font-size: 0.95rem;
+  line-height: 1;
+  animation: cv2d-sparkle-pop 1.2s ease-in-out infinite;
+}
+
+.cv2d-sparkle--2 {
+  font-size: 0.72rem;
+  animation-delay: 0.35s;
+}
+
+@keyframes cv2d-sparkle-pop {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: translateY(2px) scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1.15);
+  }
+}
+
+.cv2d-pop-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #fff3dd;
+  border: 1px solid #ecc075;
+  color: #8c4d10;
+  font-weight: 700;
+  font-size: 0.85rem;
+  animation: cv2d-pop-pulse 0.8s ease-out infinite;
+}
+
+@keyframes cv2d-pop-pulse {
+  0%,
+  100% {
+    transform: scale(0.95);
+  }
+  45% {
+    transform: scale(1.14) translateY(-2px);
+  }
+}
+
+.cv2d-think-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #627052;
+  animation: cv2d-dot-wave 1.1s ease-in-out infinite;
+}
+
+.cv2d-think-dot--2 {
+  animation-delay: 0.18s;
+}
+
+.cv2d-think-dot--3 {
+  animation-delay: 0.36s;
+}
+
+@keyframes cv2d-dot-wave {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0px);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+.cv2d-float-layer {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform;
+}
+
+.cv2d-breathe-layer {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: bottom center;
+  will-change: transform;
+}
+
+.cv2d-image {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+  transition: transform 200ms ease, filter 200ms ease;
+}
+
+.cv2d-avatar-image {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+}
+
+/* 1. Gentle Floating */
+.cv2d-stage--idle .cv2d-float-layer,
+.cv2d-stage--floating .cv2d-float-layer {
+  animation: cv2d-float 5.2s ease-in-out infinite;
+}
+
+@keyframes cv2d-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+/* 2. Idle Breathing */
+.cv2d-stage--idle .cv2d-breathe-layer {
+  animation: cv2d-breathe 4.4s ease-in-out infinite;
+}
+
+@keyframes cv2d-breathe {
+  0%,
+  100% {
+    transform: scaleY(1) scaleX(1);
+  }
+  50% {
+    transform: scaleY(1.014) scaleX(0.993);
+  }
+}
+
+/* 3. Speaking Reaction (subtle amplitude-aware bounce, no fake lip-sync) */
+.cv2d-stage--speaking .cv2d-float-layer {
+  animation: cv2d-speak-bob 0.65s ease-in-out infinite;
+}
+
+.cv2d-stage--speaking .cv2d-breathe-layer {
+  animation: cv2d-speak-pulse 0.45s ease-in-out infinite;
+}
+
+@keyframes cv2d-speak-bob {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(calc(-2px - var(--cv2d-amp, 0.25) * 3px));
+  }
+}
+
+@keyframes cv2d-speak-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(calc(1 + var(--cv2d-amp, 0.25) * 0.022));
+  }
+}
+
+/* 4. Happy Reaction */
+.cv2d-stage--happy .cv2d-breathe-layer {
+  animation: cv2d-happy-bounce 0.9s cubic-bezier(0.34, 1.35, 0.64, 1) infinite;
+}
+
+@keyframes cv2d-happy-bounce {
+  0%,
+  100% {
+    transform: translateY(0px) scaleY(1) scaleX(1);
+  }
+  40% {
+    transform: translateY(-6px) scaleY(1.022) scaleX(0.985);
+  }
+  70% {
+    transform: translateY(-1px) scaleY(0.992) scaleX(1.008);
+  }
+}
+
+/* 5. Sad Reaction */
+.cv2d-stage--sad .cv2d-breathe-layer {
+  animation: cv2d-sad-droop 3.6s ease-in-out infinite;
+}
+
+@keyframes cv2d-sad-droop {
+  0%,
+  100% {
+    transform: translateY(2px) scaleY(0.988) rotate(0deg);
+  }
+  50% {
+    transform: translateY(4px) scaleY(0.98) rotate(-0.8deg);
+  }
+}
+
+/* 6. Surprised Reaction */
+.cv2d-stage--surprised .cv2d-breathe-layer {
+  animation: cv2d-surprised-perk 1.1s ease-out infinite;
+}
+
+@keyframes cv2d-surprised-perk {
+  0% {
+    transform: translateY(0px) scale(1);
+  }
+  25% {
+    transform: translateY(-7px) scale(1.026);
+  }
+  65% {
+    transform: translateY(-3px) scale(1.012);
+  }
+  100% {
+    transform: translateY(0px) scale(1);
+  }
+}
+
+/* 7. Thinking Reaction & Subtle Image Filter Tones */
+.cv2d-stage--thinking .cv2d-breathe-layer {
+  animation: cv2d-think-tilt 2.4s ease-in-out infinite;
+}
+
+@keyframes cv2d-think-tilt {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  35% {
+    transform: translateY(-2px) rotate(-1.2deg);
+  }
+  70% {
+    transform: translateY(-1px) rotate(1.1deg);
+  }
+}
+
+.cv2d-stage--listening .cv2d-breathe-layer {
+  transform: scale(calc(1 + var(--cv2d-amp, 0) * 0.018));
+  transition: transform 90ms ease-out;
+}
+
+.cv2d-aura--interrupted {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 45%, rgba(235, 174, 82, 0.24) 0%, transparent 74%);
+}
+
+.cv2d-badge--interrupted {
+  color: #6b430e;
+  background: #fef1d8;
+  border-color: #ecc684;
+}
+
+.cv2d-stage--interrupted .cv2d-breathe-layer {
+  animation: cv2d-interrupted-perk 0.45s ease-out 1;
+}
+
+@keyframes cv2d-interrupted-perk {
+  0% {
+    transform: translateY(0px) scale(1);
+  }
+  45% {
+    transform: translateY(-4px) scale(1.018);
+  }
+  100% {
+    transform: translateY(0px) scale(1);
+  }
+}
+
+.cv2d-stage--happy .cv2d-image {
+  filter: brightness(1.03) saturate(1.06);
+}
+
+.cv2d-stage--sad .cv2d-image {
+  filter: saturate(0.86) brightness(0.97);
+}
+
+.cv2d-stage--surprised .cv2d-image {
+  filter: brightness(1.04) contrast(1.03);
+}
+
+/* Loading & Graceful Broken-Image States */
+.cv2d-state-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 1rem;
+  gap: 0.45rem;
+  color: #6a6d63;
+  font-size: 0.8125rem;
+  width: 100%;
+  height: 100%;
+}
+
+.cv2d-state-box--error {
+  color: #732a20;
+  background: rgba(253, 245, 244, 0.9);
+  border-radius: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cv2d-float-layer,
+  .cv2d-breathe-layer,
+  .cv2d-image,
+  .cv2d-sparkle,
+  .cv2d-pop-mark,
+  .cv2d-think-dot {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
